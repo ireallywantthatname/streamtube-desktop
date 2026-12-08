@@ -3276,20 +3276,7 @@ impl AppView {
                                 icon_button("new-tab", "plus", cx)
                                     .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
                             )
-                    })
-                    .child(
-                        div()
-                            .id("logo")
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .ml_2()
-                            .cursor_pointer()
-                            .on_click(Self::open_route_click(Route::Home, cx))
-                            .on_aux_click(Self::middle_click_new_tab(Route::Home, cx))
-                            .child(crate::ui::logo(px(28.)))
-                            .when(wide, |d| d.child(crate::ui::wordmark(cx))),
-                    ),
+                    }),
             )
             // Native caption hit testing must leave the controls clickable.
             .child(drag_gap("drag-l").flex_1().min_w(px(8.)))
