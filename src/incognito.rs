@@ -1,6 +1,3 @@
-//! In-memory Incognito mode: masks the signed-in YouTube account and optional
-//! browser session, and pauses local history/search writes without touching
-//! stored credentials. Always resets to off on app restart.
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -18,7 +15,6 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
-/// Switches Incognito mode on or off. Returns `true` when the state changed.
 pub fn set(on: bool) -> bool {
     if ACTIVE.swap(on, Ordering::AcqRel) == on {
         return false;
@@ -52,7 +48,6 @@ impl Drop for TestGuard {
 mod tests {
     use super::*;
     use crate::api::types::VideoItem;
-    use gpui_kit::AssetSource;
 
     #[test]
     fn incognito_masks_sessions_and_pauses_recording() {
@@ -100,8 +95,7 @@ mod tests {
 
     #[test]
     fn incognito_icon_asset_loads() {
-        let bytes = crate::assets::Assets.load("icons/incognito.svg").unwrap().unwrap();
-        let svg = std::str::from_utf8(&bytes).unwrap();
+        let svg = crate::assets::icon_svg("incognito").unwrap();
         assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
     }
 }

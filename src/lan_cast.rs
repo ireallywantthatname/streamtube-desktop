@@ -1,16 +1,15 @@
-use crate::ui::app::{Route, navigate, restore_window, route_from_link};
-use futures::{StreamExt, channel::mpsc};
-use gpui_kit::{AnyWindowHandle, App, Global};
+use crate::ui::Route;
+use crate::ui::app::route_from_link;
+use parking_lot::Mutex;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const MAX_REQUEST_BYTES: u64 = 8192;
-
-#[derive(Default)]
-struct Casting(Option<Receiver>);
-impl Global for Casting {}
 
 struct Receiver {
     stopped: Arc<AtomicBool>,
@@ -23,29 +22,33 @@ impl Drop for Receiver {
     }
 }
 
-pub(crate) fn url(cx: &App) -> Option<&str> {
-    cx.try_global::<Casting>()?.0.as_ref().map(|receiver| receiver.url.as_str())
+static CASTING: Mutex<Option<Receiver>> = Mutex::new(None);
+
+pub fn url() -> Option<String> {
+    CASTING.lock().as_ref().map(|receiver| receiver.url.clone())
 }
 
-pub(crate) fn stop(cx: &mut App) {
-    cx.set_global(Casting(None));
-    cx.refresh_windows();
+pub fn stop() {
+    *CASTING.lock() = None;
+    crate::events::refresh();
 }
 
-pub(crate) fn addresses() -> std::io::Result<Vec<Ipv4Addr>> {
-    let mut addresses: Vec<_> = if_addrs::get_if_addrs()?.into_iter()
+pub fn addresses() -> std::io::Result<Vec<Ipv4Addr>> {
+    let mut addresses: Vec<_> = if_addrs::get_if_addrs()?
+        .into_iter()
         .filter(|interface| interface.is_oper_up() && !interface.is_p2p())
         .filter_map(|interface| match interface.ip() {
             IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() => Some(ip),
             _ => None,
-        }).collect();
+        })
+        .collect();
     addresses.sort_unstable();
     addresses.dedup();
     Ok(addresses)
 }
 
-pub(crate) fn start(address: Ipv4Addr, window: AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
-    if url(cx).is_some() {
+pub fn start(address: Ipv4Addr) -> anyhow::Result<()> {
+    if CASTING.lock().is_some() {
         return Ok(());
     }
     anyhow::ensure!(address.is_private() || address.is_link_local(), "No private LAN address");
@@ -56,13 +59,16 @@ pub(crate) fn start(address: Ipv4Addr, window: AnyWindowHandle, cx: &mut App) ->
     let local = format!("http://{}/{}", listener.local_addr()?, secret);
     let stopped = Arc::new(AtomicBool::new(false));
     let shutdown = stopped.clone();
-    let (send, mut incoming) = mpsc::channel(8);
     std::thread::Builder::new().name("lan-cast".into()).spawn(move || {
-        let mut send = send;
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let _ = reply(stream, &secret, |route| send.try_send(route).is_ok());
+                    let _ = reply(stream, &secret, |route| {
+                        crate::events::dispatch(move |state, tx| {
+                            state.navigate(route, tx);
+                        });
+                        true
+                    });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(100));
@@ -71,20 +77,8 @@ pub(crate) fn start(address: Ipv4Addr, window: AnyWindowHandle, cx: &mut App) ->
             }
         }
     })?;
-    cx.set_global(Casting(Some(Receiver { stopped: stopped.clone(), url: local })));
-    cx.spawn(async move |cx| {
-        while let Some(route) = incoming.next().await {
-            if stopped.load(Ordering::Relaxed) {
-                break;
-            }
-            let _ = cx.update(|cx| window.update(cx, |_, window, cx| {
-                restore_window(window);
-                window.activate_window();
-                navigate(route, window, cx);
-            }));
-        }
-    }).detach();
-    cx.refresh_windows();
+    *CASTING.lock() = Some(Receiver { stopped, url: local });
+    crate::events::refresh();
     Ok(())
 }
 
@@ -94,7 +88,10 @@ fn video_route(input: &str) -> Option<Route> {
     if !matches!(uri.scheme_str(), Some("http" | "https")) {
         return None;
     }
-    if !matches!(uri.host()?.to_ascii_lowercase().as_str(), "youtu.be" | "youtube.com" | "www.youtube.com" | "m.youtube.com") {
+    if !matches!(
+        uri.host()?.to_ascii_lowercase().as_str(),
+        "youtu.be" | "youtube.com" | "www.youtube.com" | "m.youtube.com"
+    ) {
         return None;
     }
     if uri.authority()?.as_str().contains('@') {
@@ -128,7 +125,8 @@ fn reply(mut socket: TcpStream, token: &str, accept: impl FnOnce(Route) -> bool)
     let mut request = BufReader::new(RequestReader {
         socket: &mut socket,
         deadline: Instant::now() + Duration::from_secs(2),
-    }).take(MAX_REQUEST_BYTES);
+    })
+    .take(MAX_REQUEST_BYTES);
     let mut line = String::new();
     request.read_line(&mut line)?;
     let mut parts = line.split_whitespace();
@@ -170,7 +168,8 @@ fn reply(mut socket: TcpStream, token: &str, accept: impl FnOnce(Route) -> bool)
             };
             let mut body = vec![0; length];
             request.read_exact(&mut body)?;
-            let route = std::str::from_utf8(&body).ok()
+            let route = std::str::from_utf8(&body)
+                .ok()
                 .and_then(|body| body.strip_prefix("url="))
                 .and_then(|encoded| video_route(&crate::api::http::urldecode(&encoded.replace('+', " "))));
             let Some(route) = route else {
@@ -187,7 +186,11 @@ fn reply(mut socket: TcpStream, token: &str, accept: impl FnOnce(Route) -> bool)
 }
 
 fn send(socket: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
-    write!(socket, "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; form-action 'self'; frame-ancestors 'none'\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}", body.len())
+    write!(
+        socket,
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; form-action 'self'; frame-ancestors 'none'\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 #[cfg(test)]
@@ -204,7 +207,8 @@ mod tests {
             reply(socket, "test-token", |video| {
                 route = Some(video);
                 true
-            }).unwrap();
+            })
+            .unwrap();
             route
         });
         client.write_all(request.as_bytes()).unwrap();
@@ -221,7 +225,12 @@ mod tests {
         assert!(route.is_none());
 
         let body = "url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ";
-        let post = |path| format!("POST /{path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let post = |path| {
+            format!(
+                "POST /{path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
         let (valid, route) = exchange(&post("test-token"));
         assert!(valid.starts_with("HTTP/1.1 200"));
         assert!(matches!(route, Some(Route::Watch { id, .. }) if id == "dQw4w9WgXcQ"));
