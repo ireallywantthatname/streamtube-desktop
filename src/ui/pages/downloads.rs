@@ -1,133 +1,210 @@
-use crate::downloads::{Downloads, JobStatus};
+use super::super::state::AppState;
+use super::super::widgets::{empty_state, icon_btn, pill_btn};
+use super::super::Pal;
+use crate::api::streams;
+use crate::downloads::{self, JobStatus, ToolFetch};
 use crate::i18n::{t, tf};
-use crate::store;
-use crate::ui::app::{Route, navigate};
-use crate::ui::widgets::*;
-use crate::ui::*;
+use rune::{El, ScrollSpec, col, el, row, text};
 
-pub struct DownloadsPage {
-    scroll: ScrollHandle,
-}
+pub fn view(_s: &AppState, width: f32, height: f32, p: Pal) -> El {
+    let jobs = downloads::jobs_snapshot();
+    let ytdlp = streams::ytdlp_path();
+    let ffmpeg = downloads::ffmpeg_path();
+    let ytdlp_fetch = downloads::ytdlp_fetch();
+    let ffmpeg_fetch = downloads::ffmpeg_fetch();
 
-impl DownloadsPage {
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
-        Self { scroll: ScrollHandle::new() }
-    }
-}
+    let header = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(text(t("Downloads")).font(p.h1()).color(p.text))
+        .child(el().grow(1.0))
+        .child(pill_btn(
+            "dl-clear-done",
+            t("Clear finished"),
+            Some("trash-2"),
+            false,
+            p,
+            |_, _| {
+                downloads::clear_history();
+            },
+        ));
 
-impl Render for DownloadsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = pal(cx);
-        // read, not `default_global` (that counts as a change and redrew the
-        // window on every frame while this page was open)
-        let jobs = cx.try_global::<Downloads>().map(|d| d.jobs.lock().clone()).unwrap_or_default();
-        let dir = store::settings_snapshot().download_dir.clone();
-        let ytdlp = crate::api::streams::ytdlp_path().is_some();
-        let radius = rems(0.5 * thumbnail_corner_scale());
-        let mut list = div().flex().flex_col().gap_3();
-        for j in jobs.iter().rev() {
-            let id = j.id;
-            let vid = j.video.id.clone();
-            let (status, color): (String, Hsla) = match &j.status {
-                JobStatus::Queued => (t("Queued").into(), p.text2),
-                JobStatus::Running => (if j.detail.is_empty() { t("Starting…").into() } else { j.detail.clone() }, p.text2),
-                JobStatus::Done(path) => (tf!("Saved to {0}", path), rgb(0x2ba640).into()),
-                JobStatus::Failed(e) => (tf!("Failed: {0}", e), rgb(0xff4e45).into()),
-                JobStatus::Cancelled => (t("Cancelled").into(), p.text3),
+    let tools_bar = row()
+        .w_full()
+        .padding(14.0)
+        .gap(14.0)
+        .center_y()
+        .radius(12.0)
+        .fill(p.surface)
+        .child(tool_status("yt-dlp", ytdlp.as_deref(), ytdlp_fetch.as_ref(), downloads::YTDLP_SIZE, p, || {
+            downloads::fetch_ytdlp();
+        }))
+        .child(tool_status("FFmpeg", ffmpeg.as_deref(), ffmpeg_fetch.as_ref(), downloads::FFMPEG_SIZE, p, || {
+            downloads::fetch_ffmpeg();
+        }));
+
+    let mut content = col()
+        .key("downloads-scroll")
+        .size(width, height)
+        .padding(20.0)
+        .gap(16.0)
+        .scroll(ScrollSpec::default())
+        .child(header)
+        .child(tools_bar);
+
+    if jobs.is_empty() {
+        content = content.child(empty_state(
+            t("No downloads yet"),
+            t("Use the Download button on any video or playlist to save it locally."),
+            p,
+        ));
+    } else {
+        let mut list = col().w_full().gap(10.0);
+        for job in jobs.iter().rev() {
+            let jid = job.id;
+            let (status_label, status_color, path_done) = match &job.status {
+                JobStatus::Queued => (t("Queued").to_string(), p.text2, None),
+                JobStatus::Running => {
+                    let pct = (job.progress * 100.0).round() as u32;
+                    let d = if job.detail.is_empty() {
+                        format!("{pct}%")
+                    } else {
+                        format!("{pct}% · {}", job.detail)
+                    };
+                    (d, p.accent, None)
+                }
+                JobStatus::Done(path) => (t("Completed").to_string(), p.success, Some(path.clone())),
+                JobStatus::Failed(err) => (tf!("Failed: {0}", err), p.danger, None),
+                JobStatus::Cancelled => (t("Cancelled").to_string(), p.text2, None),
             };
-            let done_path = if let JobStatus::Done(path) = &j.status { Some(path.clone()) } else { None };
-            let running = matches!(j.status, JobStatus::Running | JobStatus::Queued);
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .p_3()
-                    .rounded_xl()
-                    .bg(p.surface)
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("dlt-{id}")))
-                            .flex_none()
-                            .w(px(160.))
-                            .h(px(90.))
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| navigate(Route::Watch { id: vid.clone(), playlist: None, start: None }, window, cx))
-                            .child(img(SharedString::from(j.video.thumbnail.clone())).size_full().aspect_ratio(16. / 9.).rounded(radius).object_fit(ObjectFit::Cover)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .child(selectable_text(SharedString::from(format!("dl-title-{id}")), j.video.title.clone()).text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate())
-                            .child(selectable_text(SharedString::from(format!("dl-meta-{id}")), tf!("{0}, format {1}", j.video.channel_name, j.format)).text_xs().text_color(p.text2))
-                            .when(running, |d| {
-                                d.child(div().w_full().h(px(4.)).rounded_full().bg(p.hover).child(div().h_full().rounded_full().w(relative(j.progress.clamp(0.0, 1.0))).bg(p.accent)))
-                            })
-                            .child(selectable_text(SharedString::from(format!("dl-status-{id}")), status).text_xs().text_color(color).truncate()),
-                    )
-                    .when(running, |d| d.child(pill(SharedString::from(format!("dlc-{id}")), Some("x"), "Cancel", cx).on_click(move |_, _, cx| crate::downloads::cancel(id, cx))))
-                    .when_some(done_path, |d, path| {
-                        let p2 = path.clone();
-                        d.child(pill(SharedString::from(format!("dlo-{id}")), Some("play"), "Open", cx).on_click(move |_, _, cx| crate::downloads::open_file(&path, cx)))
-                            .child(icon_button(SharedString::from(format!("dlf-{id}")), "folder-open", cx).on_click(move |_, _, cx| crate::ui::app::reveal_in_folder(&p2, cx)))
-                            .child(icon_button(SharedString::from(format!("dld-{id}")), "trash-2", cx).on_click(move |_, _, cx| crate::downloads::delete_file(id, cx)))
-                    })
-                    .when(!running, |d| d.child(icon_button(SharedString::from(format!("dlr-{id}")), "x", cx).on_click(move |_, _, cx| crate::downloads::remove(id, cx)))),
-            );
+
+            let mut actions = row().gap(6.0).center_y();
+            match &job.status {
+                JobStatus::Queued | JobStatus::Running => {
+                    actions = actions.child(pill_btn(
+                        format!("dl-cancel-{jid}"),
+                        t("Cancel"),
+                        Some("x"),
+                        false,
+                        p,
+                        move |_, _| downloads::cancel(jid),
+                    ));
+                }
+                JobStatus::Done(_) => {
+                    if let Some(path) = path_done {
+                        actions = actions.child(pill_btn(
+                            format!("dl-open-{jid}"),
+                            t("Open"),
+                            Some("external-link"),
+                            false,
+                            p,
+                            move |_, _| downloads::open_file(&path),
+                        ));
+                    }
+                    actions = actions
+                        .child(icon_btn(format!("dl-del-{jid}"), "trash-2", t("Delete file"), p, move |_, _| {
+                            downloads::delete_file(jid);
+                        }))
+                        .child(icon_btn(format!("dl-rm-{jid}"), "x", t("Remove"), p, move |_, _| {
+                            downloads::remove(jid);
+                        }));
+                }
+                JobStatus::Failed(_) | JobStatus::Cancelled => {
+                    let v = job.video.clone();
+                    let fmt = job.format.clone();
+                    actions = actions
+                        .child(pill_btn(
+                            format!("dl-retry-{jid}"),
+                            t("Retry"),
+                            Some("refresh-cw"),
+                            false,
+                            p,
+                            move |_, _| downloads::start(v.clone(), Some(fmt.clone())),
+                        ))
+                        .child(icon_btn(format!("dl-rm-{jid}"), "x", t("Remove"), p, move |_, _| {
+                            downloads::remove(jid);
+                        }));
+                }
+            }
+
+            let mut card = col()
+                .key(format!("dl-job-{jid}"))
+                .w_full()
+                .padding(14.0)
+                .gap(8.0)
+                .radius(12.0)
+                .fill(p.surface)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .center_y()
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(4.0)
+                                .child(text(job.video.title.as_str()).font(p.body_bold()).color(p.text).truncate())
+                                .child(
+                                    text(format!("{} · {}", job.format, status_label))
+                                        .font(p.small())
+                                        .color(status_color),
+                                ),
+                        )
+                        .child(actions),
+                );
+
+            if matches!(job.status, JobStatus::Running | JobStatus::Queued) {
+                let frac = job.progress.clamp(0.0, 1.0);
+                let bar_w = (width - 68.0).max(120.0);
+                card = card.child(
+                    el().size(bar_w, 4.0)
+                        .radius(2.0)
+                        .fill(p.surface2)
+                        .child(el().size(bar_w * frac, 4.0).radius(2.0).fill(p.accent)),
+                );
+            }
+
+            list = list.child(card);
         }
-        if jobs.is_empty() {
-            list = list.child(empty_state("download", "No downloads yet", "", cx));
-        }
-        let dir2 = dir.clone();
-        page_scroll("dl-scroll", &self.scroll).child(
-            div().flex().justify_center().px_6().pt_6().pb_24().child(
-                div()
-                    .w(px(900.))
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(section_title(t("Downloads"), cx).text_3xl())
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .when(jobs.iter().any(|j| !matches!(j.status, JobStatus::Running | JobStatus::Queued)), |d| {
-                                        d.child(pill("dl-clear", Some("list-x"), "Clear list", cx).on_click(|_, _, cx| crate::downloads::clear_history(cx)))
-                                    })
-                                    .child(pill("dl-change", Some("folder-cog"), "Change folder", cx).on_click(|_, _, cx| {
-                                        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(t("Save downloads here").into()) });
-                                        cx.spawn(async move |cx| {
-                                            if let Ok(Ok(Some(paths))) = rx.await {
-                                                if let Some(d) = paths.into_iter().next() {
-                                                    store::update_settings(|s| {
-                                                        s.download_dir = d.to_string_lossy().into_owned();
-                                                        s.download_dir_chosen = true;
-                                                    });
-                                                    let _ = cx.update(|cx| cx.refresh_windows());
-                                                }
-                                            }
-                                        })
-                                        .detach();
-                                    }))
-                                    .child(pill("dl-folder", Some("folder-open"), "Open folder", cx).on_click(move |_, _, _| {
-                                        let _ = std::fs::create_dir_all(&dir2);
-                                        let _ = open::that(&dir2);
-                                    })),
-                            ),
-                    )
-                    .child(selectable_text("dl-dir-info", tf!("Saving to {0}. Engine {1}", dir, if ytdlp { t("yt-dlp (all qualities, SponsorBlock chapters)") } else { t("built-in (combined 360p/720p or audio only). Install yt-dlp for more") })).text_sm().text_color(p.text2))
-                    .child(list),
-            ),
-        )
+        content = content.child(list);
     }
+
+    content
+}
+
+fn tool_status(
+    name: &'static str,
+    installed: Option<&str>,
+    fetch: Option<&ToolFetch>,
+    size: &str,
+    p: Pal,
+    on_install: impl Fn() + 'static,
+) -> El {
+    let mut r = row().grow(1.0).gap(10.0).center_y();
+    let status_text = match (installed, fetch) {
+        (Some(_), _) => (t("Installed").to_string(), p.success),
+        (None, Some(ToolFetch::Downloading(pct))) => (format!("{pct}%"), p.accent),
+        (None, Some(ToolFetch::Unpacking)) => (t("Installing…").to_string(), p.accent),
+        (None, None) => (format!("{} ({size})", t("Not installed")), p.text2),
+    };
+    r = r.child(
+        col()
+            .grow(1.0)
+            .gap(2.0)
+            .child(text(name).font(p.body_bold()).color(p.text))
+            .child(text(status_text.0).font(p.small()).color(status_text.1).truncate()),
+    );
+    if installed.is_none() && fetch.is_none() {
+        r = r.child(pill_btn(
+            format!("install-{name}"),
+            t("Install"),
+            Some("download"),
+            false,
+            p,
+            move |_, _| on_install(),
+        ));
+    }
+    r
 }

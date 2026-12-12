@@ -1,416 +1,272 @@
+use super::super::cards::{playlist_card, video_card};
+use super::super::image_cache::url_pixels;
+use super::super::state::AppState;
+use super::super::widgets::{empty_state, pill_btn};
+use super::super::Pal;
 use crate::api::innertube;
-use crate::i18n::{t, tf};
-use crate::api::types::*;
+use crate::api::types::Item;
+use crate::events::dispatch;
+use crate::i18n::t;
 use crate::store;
-use crate::ui::app::{MenuItem, open_menu};
-use crate::ui::cards::*;
-use crate::ui::widgets::*;
-use crate::ui::*;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use rune::{Cursor, El, ScrollSpec, SurfaceFit, col, el, row, text};
 
-pub struct ChannelPage {
-    id: String,
-    data: Load<ChannelPage0>,
-    tab: usize,
-    tab_items: Load<Vec<Item>>,
-    /// Latest / Popular / Oldest over the grid, like youtube.com
-    sort_chips: Vec<crate::api::types::SortChip>,
-    continuation: Option<String>,
-    loading_more: bool,
-    scroll: ScrollHandle,
-    search: Entity<InputState>,
-    searching: Option<String>,
-    serial: u64,
-    /// the channel description is shown in full
-    about_open: bool,
-    _sub: Subscription,
-}
+pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
+    let tab = s.tab();
+    let tab_id = tab.id;
+    let ch = &tab.channel;
 
-#[derive(Clone)]
-struct ChannelPage0 {
-    info: ChannelItem,
-    banner: Option<String>,
-    tabs: Vec<ChannelTab>,
-}
+    let mut content = col()
+        .key("channel-scroll")
+        .size(width, height)
+        .padding(20.0)
+        .gap(16.0)
+        .scroll(ScrollSpec::default());
 
-/// Tabs shown, by kind (see ChannelTab::kind), so channels work in every content language.
-const WANTED_TABS: &[&str] = &["featured", "videos", "shorts", "streams", "podcasts", "releases", "playlists", "courses", "shows"];
+    if ch.loading && ch.page.is_none() {
+        return content.child(empty_state(t("Loading channel…"), "", p));
+    }
 
-impl ChannelPage {
-    pub fn new(id: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search channel")));
-        let sub = cx.subscribe_in(&search, window, |this: &mut Self, st, ev: &InputEvent, _, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
-                let q = st.read(cx).value().to_string();
-                if !q.trim().is_empty() {
-                    this.search_channel(q, cx);
-                }
+    if let Some(err) = &ch.error {
+        return content.child(empty_state(t("Couldn't load channel"), err, p));
+    }
+
+    let Some(page) = &ch.page else {
+        return content.child(empty_state(t("Channel"), t("No channel loaded."), p));
+    };
+
+    if let Some(banner_url) = &page.banner {
+        if let Some(px) = url_pixels(banner_url) {
+            let bw = (width - 40.0).max(320.0);
+            let bh = (bw * 0.165).clamp(110.0, 220.0);
+            content = content.child(
+                el().key("ch-banner")
+                    .size(bw, bh)
+                    .radius(14.0)
+                    .clip_rounded(14.0)
+                    .pixels_fit(&px, SurfaceFit::Fill),
+            );
+        }
+    }
+
+    let mut av = el().size(88.0, 88.0).radius(44.0).clip_rounded(44.0).fill(p.surface2);
+    if let Some(url) = &page.info.avatar {
+        if let Some(px) = url_pixels(url) {
+            av = av.pixels_fit(&px, SurfaceFit::Fill);
+        }
+    }
+
+    let subscribed = store::is_subscribed(&page.info.id);
+    let cid = page.info.id.clone();
+    let cname = page.info.name.clone();
+    let cav = page.info.avatar.clone();
+
+    let mut header_info = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(text(page.info.name.as_str()).font(p.h1()).color(p.text));
+
+    let mut sub_parts = Vec::new();
+    if let Some(h) = &page.info.handle {
+        if !h.is_empty() {
+            sub_parts.push(h.as_str());
+        }
+    }
+    if !store::settings_snapshot().hide_subscriber_counts {
+        if let Some(subs) = &page.info.subscribers_text {
+            if !subs.is_empty() {
+                sub_parts.push(subs.as_str());
             }
-        });
-        let mut s = Self {
-            id,
-            data: Load::Loading,
-            tab: 0,
-            tab_items: Load::Loading,
-            sort_chips: Vec::new(),
-            continuation: None,
-            loading_more: false,
-            scroll: ScrollHandle::new(),
-            search,
-            searching: None,
-            serial: 0,
-            about_open: false,
-            _sub: sub,
-        };
-        s.load(cx);
-        s
-    }
-
-    fn load(&mut self, cx: &mut Context<Self>) {
-        let id = self.id.clone();
-        cx.spawn(async move |this, cx| {
-            // Videos tab first (most useful), header comes with it
-            let res = blocking(move || innertube::channel(&id, Some(crate::feed::VIDEOS_TAB))).await;
-            let _ = this.update(cx, |this, cx| {
-                match res {
-                    Ok(cp) => {
-                        let tabs: Vec<ChannelTab> = cp
-                            .tabs
-                            .into_iter()
-                            .filter(|t| WANTED_TABS.contains(&t.kind.as_str()))
-                            .filter(|t| !(store::settings_snapshot().hide_shorts && t.kind == "shorts"))
-                            .collect();
-                        this.tab = tabs.iter().position(|t| t.kind == "videos").unwrap_or(0);
-                        this.tab_items = Load::Ready(cp.page.items);
-                        this.continuation = cp.page.continuation;
-                        this.sort_chips = cp.sort_chips;
-                        crate::ui::app::remember_title(&cp.info.id, &cp.info.name);
-                        if !crate::incognito::active() && store::is_subscribed(&cp.info.id) {
-                            store::subscribe(&cp.info.id, &cp.info.name, cp.info.avatar.as_deref());
-                        }
-                        this.data = Load::Ready(ChannelPage0 { info: cp.info, banner: cp.banner, tabs });
-                    }
-                    Err(e) => this.data = Load::Error(e.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(d) = self.data.ready() else { return };
-        let Some(t) = d.tabs.get(idx).cloned() else { return };
-        self.tab = idx;
-        self.searching = None;
-        self.tab_items = Load::Loading;
-        self.sort_chips.clear();
-        self.continuation = None;
-        self.serial += 1;
-        let serial = self.serial;
-        let id = self.id.clone();
-        cx.spawn(async move |this, cx| {
-            let res = blocking(move || innertube::channel(&id, t.params.as_deref())).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.serial != serial {
-                    return;
-                }
-                match res {
-                    Ok(cp) => {
-                        this.tab_items = Load::Ready(cp.page.items);
-                        this.continuation = cp.page.continuation;
-                        this.sort_chips = cp.sort_chips;
-                    }
-                    Err(e) => this.tab_items = Load::Error(e.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Reloads the tab sorted by the chip at `idx`.
-    fn select_sort(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(token) = self.sort_chips.get(idx).filter(|c| !c.selected).map(|c| c.token.clone()) else { return };
-        for (i, c) in self.sort_chips.iter_mut().enumerate() {
-            c.selected = i == idx;
         }
-        self.tab_items = Load::Loading;
-        self.continuation = None;
-        self.serial += 1;
-        let serial = self.serial;
-        let info = self.data.ready().map(|d| d.info.clone());
-        cx.spawn(async move |this, cx| {
-            let res = blocking(move || innertube::browse_continue(&token)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.serial != serial {
-                    return;
-                }
-                match res {
-                    Ok(mut p) => {
-                        if let Some(info) = &info {
-                            for it in p.items.iter_mut() {
-                                if let Item::Video(v) = it {
-                                    if v.channel_name.is_empty() {
-                                        v.channel_name = info.name.clone();
-                                    }
-                                    v.channel_id.get_or_insert(info.id.clone());
-                                    if v.channel_avatar.is_none() {
-                                        v.channel_avatar = info.avatar.clone();
-                                    }
-                                }
-                            }
-                        }
-                        this.tab_items = Load::Ready(p.items);
-                        this.continuation = p.continuation;
-                    }
-                    Err(e) => this.tab_items = Load::Error(e.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
     }
-
-    fn search_channel(&mut self, q: String, cx: &mut Context<Self>) {
-        self.searching = Some(q.clone());
-        self.tab_items = Load::Loading;
-        self.continuation = None;
-        self.serial += 1;
-        let serial = self.serial;
-        let id = self.id.clone();
-        cx.spawn(async move |this, cx| {
-            let res = blocking(move || innertube::channel_search(&id, &q)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.serial != serial {
-                    return;
-                }
-                match res {
-                    Ok(p) => {
-                        this.tab_items = Load::Ready(p.items);
-                        this.continuation = p.continuation;
-                    }
-                    Err(e) => this.tab_items = Load::Error(e.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn load_more(&mut self, cx: &mut Context<Self>) {
-        let Some(tok) = self.continuation.clone() else {
-            self.loading_more = false;
-            return;
-        };
-        let info = self.data.ready().map(|d| d.info.clone());
-        cx.spawn(async move |this, cx| {
-            let res = blocking(move || innertube::browse_continue(&tok)).await;
-            let _ = this.update(cx, |this, cx| {
-                this.loading_more = false;
-                match res {
-                    Ok(mut p) => {
-                        if let Some(info) = &info {
-                            for it in p.items.iter_mut() {
-                                if let Item::Video(v) = it {
-                                    if v.channel_name.is_empty() {
-                                        v.channel_name = info.name.clone();
-                                    }
-                                    v.channel_id.get_or_insert(info.id.clone());
-                                }
-                            }
-                        }
-                        if let Some(items) = this.tab_items.ready_mut() {
-                            items.extend(p.items);
-                        }
-                        this.continuation = p.continuation;
-                    }
-                    Err(_) => this.continuation = None,
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-}
-
-impl Render for ChannelPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        localize_placeholder(&self.search, "Search channel", window, cx);
-        let p = pal(cx);
-        let has_more = self.continuation.is_some();
-        maybe_load_more(&self.scroll, &mut self.loading_more, has_more, cx, |this, cx| this.load_more(cx));
-        let width = content_width(cx).min(px(1284.));
-        let d = match &self.data {
-            Load::Loading => return page_scroll("ch-scroll", &self.scroll).child(spinner(cx)).into_any_element(),
-            Load::Error(e) => return page_scroll("ch-scroll", &self.scroll).child(error_state(e, cx)).into_any_element(),
-            Load::Ready(d) => d.clone(),
-        };
-        let s = store::settings_snapshot();
-        let subscribed = store::is_subscribed(&d.info.id);
-        let speed = store::channel_speed(&d.info.id);
-        let info2 = d.info.clone();
-        let header = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .when_some(d.banner.clone(), |el, b| {
-                el.child(div().w_full().h(width / 6.2).rounded_2xl().overflow_hidden().bg(p.surface).child(img(SharedString::from(b)).size_full().rounded_2xl().object_fit(ObjectFit::Cover)))
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_6()
-                    .py_2()
-                    .child(avatar(d.info.avatar.as_deref(), px(160.), &d.info.name, cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .flex_1()
-                            .child(selectable_text(SharedString::from(format!("ch-name-{}", d.info.id)), d.info.name.clone()).text_3xl().font_weight(FontWeight::BOLD).text_color(p.text))
-                            .child(
-                                selectable_text(
-                                    SharedString::from(format!("ch-meta-{}", d.info.id)),
-                                    [d.info.handle.clone(), d.info.subscribers_text.clone().filter(|_| !store::settings_snapshot().hide_subscriber_counts), d.info.video_count_text.clone()]
-                                        .into_iter()
-                                        .flatten()
-                                        .collect::<Vec<_>>()
-                                        .join(" • "),
-                                )
-                                .text_sm()
-                                .text_color(p.text2),
-                            )
-                            .when_some(d.info.description.clone().filter(|x| !x.trim().is_empty()), |el, desc| {
-                                // two lines unless opened: some channels write pages here
-                                let short = clamp_text(desc.trim(), 2, 180);
-                                let long = short.is_some();
-                                let open = self.about_open;
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .max_w(px(700.))
-                                        .child(div().text_sm().text_color(p.text2).child(if open || !long {
-                                            rich_text("ch-about", desc.trim().to_string(), cx)
-                                        } else {
-                                            selectable_text(SharedString::from(format!("ch-about-short-{}", d.info.id)), short.unwrap_or_default()).into_any_element()
-                                        }))
-                                        .when(long, |d| {
-                                            d.child(
-                                                div()
-                                                    .id("ch-about-more")
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.text)
-                                                    .cursor_pointer()
-                                                    .child(if open { t("Show less") } else { t("Show more") })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.about_open ^= true;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        }),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .pt_2()
-                                    .child(subscribe_button("ch-sub".into(), &d.info, subscribed, cx))
-                                    .when_some(speed, |el, sp| el.child(pill("ch-speed", Some("gauge"), tf!("{0}x speed", sp), cx)))
-                                    .child(pill("ch-more", Some("ellipsis"), "", cx).w_9().px_0().justify_center().on_click(move |ev, window, cx| {
-                                        // the channel's menu, as on its cards, plus what only its page knows
-                                        let mut items = channel_menu_items(&info2);
-                                        if store::speed_reset_available(&info2.id) {
-                                            let id = info2.id.clone();
-                                            items.push(MenuItem::new("gauge", t("Reset remembered speed"), move |_, cx| {
-                                                store::clear_channel_speed(&id);
-                                                cx.refresh_windows();
-                                            }));
-                                        }
-                                        open_menu(ev.position(), items, window, cx);
-                                    })),
-                            ),
-                    ),
-            );
-        let mut tabs = div().flex().items_center().gap_6().border_b_1().border_color(p.border);
-        for (i, t) in d.tabs.iter().enumerate() {
-            let active = i == self.tab && self.searching.is_none();
-            tabs = tabs.child(
-                div()
-                    .id(SharedString::from(format!("ct-{i}")))
-                    .py_3()
-                    .text_base()
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .text_color(if active { p.text } else { p.text2 })
-                    .when(active, |el| el.border_b_2().border_color(p.text))
-                    .hover(move |s| s.text_color(p.text))
-                    .child(crate::i18n::t(&t.title).to_string())
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_tab(i, cx))),
-            );
-        }
-        tabs = tabs.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .w(px(220.))
-                .child(icon("search").size_4().text_color(p.text2))
-                .child(Input::new(&self.search).appearance(false).cleanable(true)),
+    if !sub_parts.is_empty() {
+        header_info = header_info.child(
+            text(sub_parts.join(" · "))
+                .font(p.small())
+                .color(p.text2),
         );
-        let tab_kind = d.tabs.get(self.tab).map(|t| t.kind.clone()).unwrap_or_default();
-        let body: AnyElement = match &self.tab_items {
-            Load::Loading => spinner(cx).into_any_element(),
-            Load::Error(e) => error_state(e, cx).into_any_element(),
-            Load::Ready(items) => {
-                let items: Vec<&Item> = items
-                    .iter()
-                    .filter(|i| match i {
-                        Item::Video(v) => !store::is_filtered(v, &s) || store::settings_snapshot().blocked_channels.iter().any(|(c, _)| Some(c) == v.channel_id.as_ref()),
-                        // another blocked channel's card goes, like its videos (#267)
-                        Item::Channel(c) => !store::is_blocked_channel(&c.id, &s),
-                        _ => true,
+    }
+
+    if let Some(desc) = &page.info.description {
+        if !desc.is_empty() {
+            let shown = if ch.desc_expanded || desc.chars().count() <= 160 {
+                desc.clone()
+            } else {
+                let prefix: String = desc.chars().take(160).collect();
+                format!("{prefix}…")
+            };
+            header_info = header_info.child(
+                el().cursor(Cursor::Pointer)
+                    .on_press(|s: &mut AppState| {
+                        let d = &mut s.tab_mut().channel.desc_expanded;
+                        *d = !*d;
                     })
-                    .collect();
-                if items.is_empty() {
-                    empty_state("video-off", "This channel has no content here", "", cx).into_any_element()
-                } else if tab_kind == "shorts" && self.searching.is_none() {
-                    let (_, w) = grid_columns(width, 200.0, window.rem_size());
-                    grid(items.iter().filter_map(|i| i.as_video()).map(|v| shorts_card(v, w, cx)).collect(), width).into_any_element()
-                } else {
-                    let (_, w) = grid_columns(width, 280.0, window.rem_size());
-                    let mut col = div().flex().flex_col().gap_6().child(grid(items.iter().map(|i| grid_item(i, w, tab_kind == "featured" || self.searching.is_some(), cx)).collect(), width));
-                    if self.loading_more {
-                        col = col.child(spinner(cx));
+                    .child(text(shown).font(p.small()).color(p.text2).wrap()),
+            );
+        }
+    }
+
+    let header = row()
+        .w_full()
+        .gap(18.0)
+        .center_y()
+        .child(av)
+        .child(header_info)
+        .child(pill_btn(
+            "ch-sub",
+            if subscribed { t("Subscribed") } else { t("Subscribe") },
+            None,
+            !subscribed,
+            p,
+            move |s: &mut AppState, _| {
+                if store::is_subscribed(&cid) {
+                    store::unsubscribe(&cid);
+                    let id2 = cid.clone();
+                    if crate::api::auth::signed_in() {
+                        std::thread::spawn(move || {
+                            let _ = crate::api::auth::subscribe(&id2, false);
+                        });
                     }
-                    col.into_any_element()
+                    s.push_toast(t("Unsubscribed"));
+                } else {
+                    store::subscribe(&cid, &cname, cav.as_deref());
+                    let id2 = cid.clone();
+                    if crate::api::auth::signed_in() {
+                        std::thread::spawn(move || {
+                            let _ = crate::api::auth::subscribe(&id2, true);
+                        });
+                    }
+                    s.push_toast(t("Subscribed"));
+                }
+            },
+        ));
+    content = content.child(header);
+
+    if !page.tabs.is_empty() {
+        let mut tabs_row = row().w_full().gap(8.0).pb(6.0);
+        for (idx, t_item) in page.tabs.iter().enumerate() {
+            let cid = page.info.id.clone();
+            let params = t_item.params.clone();
+            tabs_row = tabs_row.child(pill_btn(
+                format!("ch-tab-{idx}"),
+                t_item.title.clone(),
+                None,
+                ch.active_tab == idx,
+                p,
+                move |s: &mut AppState, _| {
+                    s.tab_mut().channel.active_tab = idx;
+                    s.load_channel(tab_id, cid.clone(), params.clone());
+                },
+            ));
+        }
+        content = content.child(tabs_row);
+    }
+
+    if !page.sort_chips.is_empty() {
+        let mut sort_row = row().w_full().gap(8.0);
+        for (idx, chip) in page.sort_chips.iter().enumerate() {
+            let tok = chip.token.clone();
+            let serial = ch.serial;
+            sort_row = sort_row.child(pill_btn(
+                format!("ch-sort-{idx}"),
+                chip.title.clone(),
+                None,
+                chip.selected,
+                p,
+                move |s: &mut AppState, _| {
+                    let tok = tok.clone();
+                    s.tab_mut().channel.loading = true;
+                    std::thread::spawn(move || {
+                        let res = innertube::browse_continue(&tok);
+                        dispatch(move |state, _| {
+                            if let Some(tab) = state.tab_by_id_mut(tab_id) {
+                                if tab.channel.serial == serial {
+                                    tab.channel.loading = false;
+                                    if let Ok(mut np) = res {
+                                        np.items = super::super::state::filter_items(np.items);
+                                        if let Some(cp) = &mut tab.channel.page {
+                                            cp.page = np;
+                                            for (i, c) in cp.sort_chips.iter_mut().enumerate() {
+                                                c.selected = i == idx;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
+                },
+            ));
+        }
+        content = content.child(sort_row);
+    }
+
+    let settings = store::settings_snapshot();
+    let cols = if settings.grid_columns > 0 {
+        settings.grid_columns as usize
+    } else {
+        ((width - 40.0) / 310.0).floor().clamp(1.0, 6.0) as usize
+    };
+    let gap = 16.0;
+    let card_w = ((width - 40.0 - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(200.0);
+
+    if page.page.items.is_empty() {
+        content = content.child(empty_state(t("Nothing here yet"), "", p));
+    } else {
+        let mut idx = 0;
+        while idx < page.page.items.len() {
+            let end = (idx + cols).min(page.page.items.len());
+            let mut r = row().w_full().gap(gap);
+            for (offset, item) in page.page.items[idx..end].iter().enumerate() {
+                let k = format!("ch-item-{}", idx + offset);
+                match item {
+                    Item::Video(v) => r = r.child(video_card(k, v, card_w, p, s)),
+                    Item::Playlist(pl) => r = r.child(playlist_card(k, pl, card_w, p)),
+                    Item::Channel(_) => {}
                 }
             }
-        };
-        page_scroll("ch-scroll", &self.scroll)
-            .child(
-                div()
-                    .flex()
-                    .justify_center()
-                    .px_6()
-                    .pt_4()
-                    .pb_24()
-                    .child(div().w(width).flex().flex_col().gap_4().child(header).child(tabs).when(self.searching.is_none() && !self.sort_chips.is_empty(), |d| {
-                        d.child(div().flex().gap_3().children(self.sort_chips.iter().enumerate().map(|(i, c)| {
-                            chip(SharedString::from(format!("ch-sort-{i}")), c.title.clone(), c.selected, cx)
-                                .on_click(cx.listener(move |this, _, _, cx| this.select_sort(i, cx)))
-                        })))
-                    }).child(body)),
-            )
-            .into_any_element()
+            content = content.child(r);
+            idx = end;
+        }
     }
+
+    if let Some(cont) = page.page.continuation.clone() {
+        let serial = ch.serial;
+        let loading = ch.loading;
+        content = content.child(
+            row().w_full().center().py(12.0).child(pill_btn(
+                "ch-more",
+                if loading { t("Loading…") } else { t("Load more") },
+                None,
+                false,
+                p,
+                move |s: &mut AppState, _| {
+                    if s.tab().channel.loading {
+                        return;
+                    }
+                    s.tab_mut().channel.loading = true;
+                    let tok = cont.clone();
+                    std::thread::spawn(move || {
+                        let res = innertube::browse_continue(&tok);
+                        dispatch(move |state, _| {
+                            if let Some(tab) = state.tab_by_id_mut(tab_id) {
+                                if tab.channel.serial == serial {
+                                    tab.channel.loading = false;
+                                    if let Ok(mut np) = res {
+                                        np.items = super::super::state::filter_items(np.items);
+                                        if let Some(cp) = &mut tab.channel.page {
+                                            cp.page.items.extend(np.items);
+                                            cp.page.continuation = np.continuation;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
+                },
+            )),
+        );
+    }
+
+    content
 }
