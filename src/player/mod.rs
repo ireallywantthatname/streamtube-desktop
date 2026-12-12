@@ -1,8 +1,9 @@
 pub mod aspect;
+pub mod captions;
 pub mod controller;
+pub mod gpu_surface;
 pub mod mpv;
-pub mod view;
 pub mod preview;
 pub mod proxy;
 pub mod shorts_preload;
-mod captions;
+pub mod view;
