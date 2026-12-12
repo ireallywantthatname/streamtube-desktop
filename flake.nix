@@ -1,5 +1,5 @@
 {
-  description = "A YouTube desktop client in Rust + GPUI with SponsorBlock, DeArrow, and local subscriptions";
+  description = "A Linux GPU-first YouTube desktop client in Rust + Rune with SponsorBlock, DeArrow, and local subscriptions";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -16,6 +16,7 @@
           mpv-unwrapped
           vulkan-loader
           libGL
+          mesa
           wayland
           libxkbcommon
           libx11
@@ -60,6 +61,7 @@
             libxi
             vulkan-headers
             vulkan-loader
+            mesa
             openssl
             zstd
             sqlite
