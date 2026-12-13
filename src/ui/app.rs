@@ -339,6 +339,8 @@ pub fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
 
     let active_route = s.tab().route();
     let active_shows_video = matches!(active_route, Route::Watch { .. } | Route::Shorts(_))
+        || s.fullscreen
+        || s.windowed_fullscreen
         || s.miniplayer_open
         || s.music_now_playing;
     let active_uses_own = s.tabs[active_idx].player.is_some();
@@ -464,7 +466,7 @@ pub fn on_key_up(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         if s.space_down_at.take().is_some() {
             if s.player().boost.is_some() {
                 s.player_mut().end_boost();
-            } else if s.player().video.is_some() {
+            } else if s.modal.is_none() && s.player().video.is_some() {
                 s.player_mut().toggle_pause();
                 let fb = if s.player().paused {
                     KeyboardFeedback::Pause
@@ -480,50 +482,122 @@ pub fn on_key_up(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     false
 }
 
-pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if tx.text_focused() {
-        if s.search_focused && !s.search_suggestions.is_empty() {
-            let count = s.search_suggestions.len().min(8);
-            match ev.key {
-                Key::Down => {
-                    let next = match s.search_selected {
-                        None => 0,
-                        Some(i) => (i + 1) % count,
-                    };
-                    s.search_selected = Some(next);
-                    return true;
-                }
-                Key::Up => {
-                    let next = match s.search_selected {
-                        None => count.saturating_sub(1),
-                        Some(0) => count.saturating_sub(1),
-                        Some(i) => i - 1,
-                    };
-                    s.search_selected = Some(next);
-                    return true;
-                }
-                Key::Enter => {
-                    if let Some(i) = s.search_selected {
-                        if let Some(q) = s.search_suggestions.get(i).cloned() {
-                            s.search_edit = rune::TextEdit::new(&q);
-                            s.submit_search(q, tx);
-                            tx.blur();
-                            return true;
-                        }
+pub fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape && tx.text_focused() {
+        tx.blur();
+        s.search_focused = false;
+        s.search_selected = None;
+        if s.modal.is_some() {
+            s.close_modal();
+        }
+        return true;
+    }
+    false
+}
+
+fn search_input_key_preview(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.search_suggestions.is_empty() {
+        let count = s.search_suggestions.len().min(8);
+        match ev.key {
+            Key::Down => {
+                let next = match s.search_selected {
+                    None => 0,
+                    Some(i) => (i + 1) % count,
+                };
+                s.search_selected = Some(next);
+                return true;
+            }
+            Key::Up => {
+                let next = match s.search_selected {
+                    None => count.saturating_sub(1),
+                    Some(0) => count.saturating_sub(1),
+                    Some(i) => i - 1,
+                };
+                s.search_selected = Some(next);
+                return true;
+            }
+            Key::Enter => {
+                if let Some(i) = s.search_selected {
+                    if let Some(q) = s.search_suggestions.get(i).cloned() {
+                        s.search_edit = rune::TextEdit::new(&q);
+                        s.submit_search(q, tx);
+                        tx.blur();
+                        return true;
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
-        if ev.key == Key::Escape {
-            tx.blur();
-            s.search_focused = false;
-            s.search_selected = None;
-            if s.modal.is_some() {
-                s.close_modal();
-            }
+    }
+    if ev.key == Key::Escape {
+        tx.blur();
+        s.search_focused = false;
+        s.search_selected = None;
+        return true;
+    }
+    false
+}
+
+pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if on_key_capture(s, ev, tx) {
+        return true;
+    }
+
+    let has_video = s.player().video.is_some();
+    match &ev.key {
+        Key::Media(MediaKey::PlayPause) if has_video => {
+            s.player_mut().toggle_pause();
             return true;
         }
+        Key::Media(MediaKey::Play) if has_video => {
+            s.player_mut().set_paused(false);
+            return true;
+        }
+        Key::Media(MediaKey::Pause | MediaKey::Stop) if has_video => {
+            s.player_mut().set_paused(true);
+            return true;
+        }
+        Key::Media(MediaKey::Next) if has_video => {
+            s.play_next(tx);
+            return true;
+        }
+        Key::Media(MediaKey::Previous) if has_video => {
+            s.play_previous(tx);
+            return true;
+        }
+        _ => {}
+    }
+
+    if ev.key == Key::Escape {
+        if s.modal.is_some() {
+            s.close_modal();
+            return true;
+        }
+        if s.context_menu.is_some() {
+            s.context_menu = None;
+            return true;
+        }
+        if s.player_menu.is_some() {
+            s.player_menu = None;
+            return true;
+        }
+        if s.drawer_open {
+            s.drawer_open = false;
+            return true;
+        }
+        if s.fullscreen {
+            s.fullscreen = false;
+            tx.set_full_screen(false);
+            return true;
+        }
+        if s.windowed_fullscreen {
+            s.windowed_fullscreen = false;
+            return true;
+        }
+        return false;
+    }
+
+    if s.modal.is_some() {
         return false;
     }
 
@@ -605,14 +679,6 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.switch_tab(next);
                 return true;
             }
-            Key::Left if s.player().video.is_some() => {
-                s.player_mut().seek_chapter(-1);
-                return true;
-            }
-            Key::Right if s.player().video.is_some() => {
-                s.player_mut().seek_chapter(1);
-                return true;
-            }
             _ => {}
         }
     }
@@ -631,73 +697,47 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    let has_video = s.player().video.is_some();
+    match &ev.key {
+        Key::BrowserBack => {
+            s.go_back(tx);
+            return true;
+        }
+        Key::BrowserForward => {
+            s.go_forward(tx);
+            return true;
+        }
+        Key::Function(5) => {
+            s.reload_current_route();
+            return true;
+        }
+        _ => {}
+    }
+
+    if tx.text_focused() {
+        return false;
+    }
+
+    if ev.mods.ctrl {
+        match &ev.key {
+            Key::Left if has_video => {
+                s.player_mut().seek_chapter(-1);
+                return true;
+            }
+            Key::Right if has_video => {
+                s.player_mut().seek_chapter(1);
+                return true;
+            }
+            _ => {}
+        }
+    }
+
     let route = s.tab().route();
     let in_video_view = matches!(route, Route::Watch { .. } | Route::Shorts(_))
         || s.fullscreen
         || s.windowed_fullscreen;
+    let in_playback_controls = in_video_view || s.music_mode || s.miniplayer_open;
 
     match &ev.key {
-        Key::BrowserBack => {
-            s.go_back(tx);
-            true
-        }
-        Key::BrowserForward => {
-            s.go_forward(tx);
-            true
-        }
-        Key::Function(5) => {
-            s.reload_current_route();
-            true
-        }
-        Key::Escape => {
-            if s.modal.is_some() {
-                s.close_modal();
-                return true;
-            }
-            if s.context_menu.is_some() {
-                s.context_menu = None;
-                return true;
-            }
-            if s.player_menu.is_some() {
-                s.player_menu = None;
-                return true;
-            }
-            if s.drawer_open {
-                s.drawer_open = false;
-                return true;
-            }
-            if s.fullscreen {
-                s.fullscreen = false;
-                tx.set_full_screen(false);
-                return true;
-            }
-            if s.windowed_fullscreen {
-                s.windowed_fullscreen = false;
-                return true;
-            }
-            false
-        }
-        Key::Media(MediaKey::PlayPause) if has_video => {
-            s.player_mut().toggle_pause();
-            true
-        }
-        Key::Media(MediaKey::Play) if has_video => {
-            s.player_mut().set_paused(false);
-            true
-        }
-        Key::Media(MediaKey::Pause | MediaKey::Stop) if has_video => {
-            s.player_mut().set_paused(true);
-            true
-        }
-        Key::Media(MediaKey::Next) if has_video => {
-            s.play_next(tx);
-            true
-        }
-        Key::Media(MediaKey::Previous) if has_video => {
-            s.play_previous(tx);
-            true
-        }
         Key::Home if has_video && in_video_view => {
             s.player_mut().seek_to(0.0);
             s.bump_controls();
@@ -752,7 +792,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             false
         }
-        Key::Text(raw) if !ev.mods.ctrl && !ev.mods.alt => {
+        Key::Text(raw) if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd => {
             let mapped = shortcut_key(raw);
             let lower = mapped.to_ascii_lowercase();
             if lower == "/" {
@@ -765,13 +805,13 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return false;
             }
             match lower.as_str() {
-                " " => {
+                " " if in_video_view => {
                     if s.space_down_at.is_none() {
                         s.space_down_at = Some(Instant::now());
                     }
                     true
                 }
-                "k" => {
+                "k" if in_playback_controls => {
                     s.player_mut().toggle_pause();
                     let fb = if s.player().paused {
                         KeyboardFeedback::Pause
@@ -782,23 +822,23 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.bump_controls();
                     true
                 }
-                "j" => {
+                "j" if in_video_view => {
                     s.player_mut().seek_by(-10.0);
                     s.show_feedback(KeyboardFeedback::Seek(-10.0));
                     true
                 }
-                "l" => {
+                "l" if in_video_view => {
                     s.player_mut().seek_by(10.0);
                     s.show_feedback(KeyboardFeedback::Seek(10.0));
                     true
                 }
-                "m" => {
+                "m" if in_playback_controls => {
                     s.player_mut().toggle_mute();
                     let muted = s.player().muted;
                     s.show_feedback(KeyboardFeedback::Mute(muted));
                     true
                 }
-                "f" => {
+                "f" if in_video_view => {
                     s.fullscreen = !s.fullscreen;
                     if s.fullscreen {
                         s.windowed_fullscreen = false;
@@ -806,7 +846,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     tx.set_full_screen(s.fullscreen);
                     true
                 }
-                "'" => {
+                "'" if in_video_view => {
                     if s.fullscreen {
                         s.fullscreen = false;
                         tx.set_full_screen(false);
@@ -814,80 +854,80 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.windowed_fullscreen = !s.windowed_fullscreen;
                     true
                 }
-                "t" => {
+                "t" if in_video_view => {
                     s.theater = !s.theater;
                     store::update_settings(|st| st.theater_mode = s.theater);
                     true
                 }
-                "a" if ev.mods.shift => {
+                "a" if ev.mods.shift && in_video_view => {
                     s.player_mut().ab_mark_a();
                     s.push_toast(t("Loop A set"));
                     true
                 }
-                "a" => {
+                "a" if in_video_view => {
                     let next = !s.player().audio_only;
                     s.player_mut().set_audio_only(next);
                     s.push_toast(if next { t("Audio only") } else { t("Video on") });
                     true
                 }
-                "b" if ev.mods.shift => {
+                "b" if ev.mods.shift && in_video_view => {
                     s.player_mut().ab_mark_b();
                     s.push_toast(t("Loop B set"));
                     true
                 }
-                "x" if ev.mods.shift => {
+                "x" if ev.mods.shift && in_video_view => {
                     s.player_mut().ab_clear();
                     s.push_toast(t("Loop cleared"));
                     true
                 }
-                "i" if ev.mods.shift => {
+                "i" if ev.mods.shift && in_video_view => {
                     s.player_mut().show_stats = !s.player().show_stats;
                     true
                 }
-                "i" => {
+                "i" if in_playback_controls => {
                     pip::toggle(s, tx);
                     true
                 }
-                "c" => {
+                "c" if in_video_view => {
                     s.player_mut().toggle_captions();
                     true
                 }
-                "z" => {
+                "z" if in_video_view => {
                     let next = aspect::next_mode(&store::settings_snapshot().aspect_mode);
                     store::update_settings(|st| st.aspect_mode = next.to_string());
                     s.player_mut().apply_settings();
                     s.push_toast(format!("{}: {}", t("Aspect ratio"), t(aspect::label(next))));
                     true
                 }
-                "," if s.player().paused => {
+                "," if s.player().paused && in_video_view => {
                     s.player_mut().frame_step(false);
                     true
                 }
-                "." if s.player().paused => {
+                "." if s.player().paused && in_video_view => {
                     s.player_mut().frame_step(true);
                     true
                 }
-                ">" | "+" | "=" => {
+                ">" | "+" | "=" if in_playback_controls => {
                     s.player_mut().step_speed(true);
                     let sp = s.player().speed;
                     s.show_feedback(KeyboardFeedback::Speed(sp));
                     true
                 }
-                "<" | "-" => {
+                "<" | "-" if in_playback_controls => {
                     s.player_mut().step_speed(false);
                     let sp = s.player().speed;
                     s.show_feedback(KeyboardFeedback::Speed(sp));
                     true
                 }
-                "n" if ev.mods.shift => {
+                "n" if ev.mods.shift && in_playback_controls => {
                     s.play_next(tx);
                     true
                 }
-                "p" if ev.mods.shift => {
+                "p" if ev.mods.shift && in_playback_controls => {
                     s.play_previous(tx);
                     true
                 }
-                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if in_video_view => {
                     let digit = lower.parse::<u32>().unwrap_or(0) as f64;
                     let dur = s.player().duration;
                     if dur > 0.0 {
@@ -1123,6 +1163,7 @@ fn top_bar(s: &AppState, vw: f32, p: Pal) -> El {
                 .min_w(0.0)
                 .placeholder(t("Search YouTube or paste a link…"), p.text3)
                 .single_line()
+                .on_key_preview(search_input_key_preview)
                 .on_edit(|s: &mut AppState| &mut s.search_edit)
                 .on_focus_change(|s: &mut AppState, focused, _| {
                     s.search_focused = focused;
@@ -3003,6 +3044,166 @@ mod shortcut_tests {
             emit(AppEvent::Tray(TrayCommand::HostLost));
             let _ = poll(s, 0.0, tx);
             assert!(!s.hidden_to_tray);
+        });
+    }
+
+    #[test]
+    fn search_suggestions_keyboard_nav_and_typing_shortcuts_work_headlessly() {
+        use super::{AppState, Route, on_key, on_key_capture, view};
+        use crate::api::types::VideoItem;
+        use rune::{Env, Key, KeyEvent, MediaKey, Mods, Runtime};
+
+        let mut rt = Runtime::new(AppState::new(), view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(on_key);
+        rt.set_media_keys(true);
+        rt.frame(0.0);
+
+        rt.update(|s, tx| {
+            s.player_mut().video = Some(VideoItem {
+                id: "media-vid".into(),
+                ..Default::default()
+            });
+            s.player_mut().paused = true;
+            tx.focus("search-input", true);
+        });
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            s.search_suggestions = vec!["rust gui".into(), "rune ui".into()];
+            s.search_focused = true;
+        });
+        rt.frame(0.0);
+
+        rt.key(KeyEvent::from(Key::Down));
+        rt.frame(0.0);
+        assert_eq!(rt.state.search_selected, Some(0));
+
+        rt.key(KeyEvent::from(Key::Down));
+        rt.frame(0.0);
+        assert_eq!(rt.state.search_selected, Some(1));
+
+        rt.key(KeyEvent::from(Key::Up));
+        rt.frame(0.0);
+        assert_eq!(rt.state.search_selected, Some(0));
+
+        rt.key(KeyEvent {
+            key: Key::Command('t'),
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs.len(), 2);
+
+        rt.key(KeyEvent::from(Key::Media(MediaKey::PlayPause)));
+        rt.frame(0.0);
+        assert!(!rt.state.player().paused);
+
+        rt.update(|s, tx| {
+            s.switch_tab(0);
+            s.search_suggestions = vec!["rust gui".into(), "rune ui".into()];
+            s.search_focused = true;
+            s.search_selected = Some(1);
+            tx.focus("search-input", true);
+        });
+        rt.frame(0.0);
+
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(0.0);
+        assert_eq!(rt.state.tab().route(), Route::Search("rune ui".into()));
+        assert!(!rt.state.search_focused);
+
+        rt.update(|s, tx| {
+            s.modal = Some(super::Modal::CreatePlaylist);
+            s.search_focused = true;
+            assert!(!on_key_capture(s, &KeyEvent::from(Key::Escape), tx));
+        });
+    }
+
+    #[test]
+    fn modals_and_non_video_routes_block_stray_shortcuts() {
+        use super::{AppState, Modal, on_key, view};
+        use crate::api::types::VideoItem;
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+        let mut rt = Runtime::new(AppState::new(), view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.update(|s, tx| {
+            s.player_mut().video = Some(VideoItem {
+                id: "bg-vid".into(),
+                ..Default::default()
+            });
+            s.player_mut().paused = true;
+
+            assert!(!on_key(
+                s,
+                &KeyEvent {
+                    key: Key::Text("f".into()),
+                    mods: Mods::default(),
+                },
+                tx
+            ));
+            assert!(!s.fullscreen);
+
+            assert!(!on_key(
+                s,
+                &KeyEvent {
+                    key: Key::Text("'".into()),
+                    mods: Mods::default(),
+                },
+                tx
+            ));
+            assert!(!s.windowed_fullscreen);
+
+            assert!(!on_key(
+                s,
+                &KeyEvent {
+                    key: Key::Text("k".into()),
+                    mods: Mods {
+                        cmd: true,
+                        ..Default::default()
+                    },
+                },
+                tx
+            ));
+            assert!(s.player().paused);
+
+            s.navigate(
+                Route::Watch {
+                    id: "bg-vid".into(),
+                    playlist: None,
+                    start: None,
+                },
+                tx,
+            );
+            s.modal = Some(Modal::CreatePlaylist);
+
+            assert!(!on_key(
+                s,
+                &KeyEvent {
+                    key: Key::Text("k".into()),
+                    mods: Mods::default(),
+                },
+                tx
+            ));
+            assert!(s.player().paused);
+
+            assert!(!on_key(
+                s,
+                &KeyEvent {
+                    key: Key::Command('t'),
+                    mods: Mods {
+                        ctrl: true,
+                        cmd: true,
+                        ..Default::default()
+                    },
+                },
+                tx
+            ));
+            assert_eq!(s.tabs.len(), 1);
+
+            assert!(on_key(s, &KeyEvent::from(Key::Escape), tx));
+            assert!(s.modal.is_none());
         });
     }
 }
