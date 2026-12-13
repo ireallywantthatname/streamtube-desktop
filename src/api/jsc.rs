@@ -1,11 +1,3 @@
-//! JavaScript challenges in YouTube stream URLs: the `n` parameter and the
-//! `signatureCipher` of the TV client's formats are scrambled by YouTube's player
-//! script, and a URL left unsolved is answered with 403. They are solved with
-//! yt-dlp's challenge solver scripts (github.com/yt-dlp/ejs, public domain).
-//! The scripts run the whole player script, so a JavaScript engine is needed:
-//! Deno or Node.js when one is on the machine (a V8 start solves a new player
-//! in half a second), otherwise the QuickJS engine built into the app (about
-//! two seconds, once per player version; the results are cached).
 use super::http;
 use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
@@ -19,22 +11,17 @@ use std::time::{Duration, Instant};
 const EJS_RELEASE: &str = "https://github.com/yt-dlp/ejs/releases/latest/download";
 const LIB_SCRIPT: &str = "yt.solver.lib.min.js";
 const CORE_SCRIPT: &str = "yt.solver.core.min.js";
-/// A solve takes an external runtime about a second; a wedged one is killed after this.
 const RUN_TIMEOUT: Duration = Duration::from_secs(90);
-/// How long a downloaded solver script is used before looking for a newer release.
 const SCRIPT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// YouTube's current TV player script.
 pub struct Player {
     pub id: String,
     pub js: String,
-    /// `signatureTimestamp`: player requests without it get "The page needs to be reloaded".
     pub sts: Option<u64>,
 }
 
 static PLAYER: Mutex<Option<(Arc<Player>, Instant)>> = Mutex::new(None);
 
-/// The current player script, cached for an hour.
 pub fn player() -> Result<Arc<Player>> {
     if let Some((p, t)) = PLAYER.lock().clone() {
         if t.elapsed() < Duration::from_secs(3600) {
@@ -56,7 +43,6 @@ pub fn player() -> Result<Arc<Player>> {
     Ok(player)
 }
 
-/// `.../s/player/<id>/...` from the iframe API script (slashes are escaped there).
 fn player_id(api: &str) -> Option<String> {
     let i = api.find("player\\/").map(|i| i + 8).or_else(|| api.find("player/").map(|i| i + 7))?;
     let id: String = api[i..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
@@ -73,7 +59,6 @@ fn signature_timestamp(js: &str) -> Option<u64> {
 enum Kind {
     Deno,
     Node,
-    /// QuickJS linked into the app, through `rquickjs`
     Embedded,
 }
 
@@ -99,9 +84,6 @@ impl Runtime {
     }
 }
 
-/// yt-dlp only enables Deno by itself, and without a JavaScript runtime the
-/// signed-in requests come back with no formats (#260): point it at the
-/// runtime the app found.
 pub fn ytdlp_runtime_args() -> Vec<std::ffi::OsString> {
     let r = runtime();
     let name = match r.kind {
@@ -116,9 +98,6 @@ pub fn ytdlp_runtime_args() -> Vec<std::ffi::OsString> {
 
 static RUNTIME: Mutex<Option<(Option<Runtime>, Instant)>> = Mutex::new(None);
 
-/// The JavaScript runtime to solve with: Deno or Node.js from this machine when
-/// one is found, else the built-in engine. A miss is rechecked after a minute
-/// so installing one takes effect without a restart.
 pub fn runtime() -> Runtime {
     if let Some((r, t)) = RUNTIME.lock().clone() {
         if r.is_some() || t.elapsed() < Duration::from_secs(60) {
@@ -130,35 +109,19 @@ pub fn runtime() -> Runtime {
     found.unwrap_or_else(Runtime::embedded)
 }
 
-/// Directories the runtimes are usually installed to, for when the app was
-/// started with a minimal PATH (Finder, a desktop launcher).
 fn extra_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let home = dirs::home_dir();
-    if cfg!(windows) {
-        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(p) = std::env::var_os(var) {
-                dirs.push(PathBuf::from(p).join("nodejs"));
-            }
-        }
-        if let Some(h) = &home {
-            dirs.push(h.join(".deno").join("bin"));
-            dirs.push(h.join("AppData").join("Local").join("Programs").join("nodejs"));
-            dirs.push(h.join("scoop").join("shims"));
-        }
-    } else {
-        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/snap/bin"].map(PathBuf::from));
-        if let Some(h) = &home {
-            dirs.push(h.join(".deno").join("bin"));
-            dirs.push(h.join(".volta").join("bin"));
-            dirs.push(h.join(".local").join("bin"));
-            // nvm keeps one directory per Node version
-            if let Ok(rd) = std::fs::read_dir(h.join(".nvm").join("versions").join("node")) {
-                let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("bin")).collect();
-                v.sort();
-                v.reverse();
-                dirs.extend(v);
-            }
+    dirs.extend(["/usr/local/bin", "/usr/bin", "/snap/bin"].map(PathBuf::from));
+    if let Some(h) = &home {
+        dirs.push(h.join(".deno").join("bin"));
+        dirs.push(h.join(".volta").join("bin"));
+        dirs.push(h.join(".local").join("bin"));
+        if let Ok(rd) = std::fs::read_dir(h.join(".nvm").join("versions").join("node")) {
+            let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("bin")).collect();
+            v.sort();
+            v.reverse();
+            dirs.extend(v);
         }
     }
     dirs
@@ -170,10 +133,7 @@ fn find_runtime() -> Option<Runtime> {
     let mut best: Option<Runtime> = None;
     for (kind, exe, min) in [(Kind::Deno, "deno", (2, 3, 0)), (Kind::Node, "node", (22, 0, 0))] {
         for dir in &dirs {
-            let mut path = dir.join(exe);
-            if cfg!(windows) {
-                path.set_extension("exe");
-            }
+            let path = dir.join(exe);
             if !path.is_file() {
                 continue;
             }
@@ -182,7 +142,6 @@ fn find_runtime() -> Option<Runtime> {
                 continue;
             }
             let r = Runtime { kind, path, version };
-            // Deno is preferred: it needs no permission flags and starts faster
             if best.as_ref().is_none_or(|b| b.kind == Kind::Node && kind == Kind::Deno) {
                 best = Some(r);
             }
@@ -195,12 +154,10 @@ fn find_runtime() -> Option<Runtime> {
 fn probe_version(path: &std::path::Path) -> Option<(u64, u64, u64)> {
     let mut cmd = Command::new(path);
     cmd.arg("--version").stdin(Stdio::null());
-    crate::api::streams::hide_window(&mut cmd);
     let out = cmd.output().ok()?;
     parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// The first `a.b.c` in text such as `deno 2.9.8 (stable, ...)` or `v24.20.0`.
 fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     text.split(|c: char| c.is_whitespace() || c == 'v' || c == '(' || c == ')').find_map(|tok| {
         let mut it = tok.split('.').map(|p| p.parse::<u64>().ok());
@@ -211,14 +168,10 @@ fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     })
 }
 
-/// The solver's lib and core scripts.
 type Scripts = Arc<(String, String)>;
 
 static SCRIPTS: Mutex<Option<(Scripts, Instant)>> = Mutex::new(None);
 
-/// The solver's lib and core scripts: from the data directory when they are
-/// less than a week old, otherwise the latest release (the old copy is kept
-/// when the download fails).
 fn scripts() -> Result<Scripts> {
     if let Some((s, t)) = SCRIPTS.lock().clone() {
         if t.elapsed() < Duration::from_secs(24 * 3600) {
@@ -259,7 +212,6 @@ pub struct Solved {
     pub sig: HashMap<String, String>,
 }
 
-/// Solved challenges by (player id, is signature, challenge).
 type SolvedCache = Mutex<HashMap<(String, bool, String), String>>;
 
 fn solved_cache() -> &'static SolvedCache {
@@ -267,9 +219,6 @@ fn solved_cache() -> &'static SolvedCache {
     C.get_or_init(Default::default)
 }
 
-/// Solves `n` and signature challenges against the given player. Results are
-/// cached per player, so a video whose challenges were seen before costs no
-/// process start.
 pub fn solve(player: &Player, n: &[String], sig: &[String]) -> Result<Solved> {
     let mut out = Solved::default();
     let (mut todo_n, mut todo_sig) = (Vec::new(), Vec::new());
@@ -341,7 +290,6 @@ pub fn solve(player: &Player, n: &[String], sig: &[String]) -> Result<Solved> {
     Ok(out)
 }
 
-/// Runs the program in the runtime, returning what it logged to the console.
 fn run(rt: &Runtime, program: String) -> Result<String> {
     if rt.kind == Kind::Embedded {
         return run_embedded(program);
@@ -352,7 +300,6 @@ fn run(rt: &Runtime, program: String) -> Result<String> {
             cmd.args(["run", "--ext=js", "--no-code-cache", "--no-prompt", "--no-remote", "--no-lock", "--node-modules-dir=none", "--no-config", "-"]);
         }
         Kind::Node => {
-            // the permission flag left experimental status in Node 23.5
             if rt.version >= (23, 5, 0) {
                 cmd.arg("--permission");
             } else {
@@ -363,7 +310,6 @@ fn run(rt: &Runtime, program: String) -> Result<String> {
         Kind::Embedded => unreachable!(),
     }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    crate::api::streams::hide_window(&mut cmd);
     let mut child = cmd.spawn().with_context(|| format!("starting {}", rt.describe()))?;
     let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
     let writer = std::thread::spawn(move || {
@@ -403,9 +349,6 @@ fn read_all(pipe: Option<&mut impl std::io::Read>) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// Runs the program in the built-in QuickJS engine. The player script recurses
-/// deeply, so it gets its own thread with a large stack; `console.log` is the
-/// one browser API the solver's output needs.
 fn run_embedded(program: String) -> Result<String> {
     use rquickjs::{Context, Function, Object, Runtime};
     let worker = std::thread::Builder::new().name("quickjs".into()).stack_size(64 << 20).spawn(move || -> Result<String> {
@@ -478,7 +421,6 @@ mod tests {
         assert_eq!(s.n.len(), 1);
     }
 
-    /// The built-in engine against the live player, whatever else is installed.
     #[test]
     #[ignore = "needs network; takes a couple of seconds"]
     fn embedded_engine_solves_live_challenges() {

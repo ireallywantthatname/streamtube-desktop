@@ -1,21 +1,13 @@
-//! Local streaming proxy for googlevideo URLs.
-//!
-//! YouTube refuses open-ended range requests on stream URLs (HTTP 403) and
-//! throttles large single requests. mpv asks for whole files, so it talks to
-//! this proxy instead, which serves mpv's (possibly open-ended) ranges by
-//! fetching bounded chunks from YouTube, like yt-dlp's chunked downloader.
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, OnceLock};
 
-const FIRST_CHUNK: u64 = 1 << 20; // small first chunk: fast start and seeks
+const FIRST_CHUNK: u64 = 1 << 20;
 const CHUNK: u64 = 8 << 20;
-/// How long a freshly handed-out stream URL may answer 403 before it counts as refused.
 const FRESH_URL_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 
-// Key by the complete signed URL. Keep only immutable VOD playlists here.
 type PlaylistCache = VecDeque<(String, Arc<str>)>;
 static PLAYLISTS: Mutex<PlaylistCache> = Mutex::new(VecDeque::new());
 
@@ -51,7 +43,6 @@ struct Entry {
 #[derive(Default)]
 struct StreamTable {
     streams: HashMap<u64, Entry>,
-    /// Deduplication index: mime -> (url -> id), kept in sync with `streams`.
     by_key: HashMap<String, HashMap<String, u64>>,
     next: u64,
     use_seq: u64,
@@ -126,8 +117,6 @@ impl StreamTable {
     }
 
     fn evict(&mut self) {
-        // Evict least-recently-used non-HLS entries first so active/recent HLS
-        // playlists are never displaced by live segment churn.
         let mut media: Vec<(u64, u64)> = self
             .streams
             .iter()
@@ -172,8 +161,6 @@ impl StreamTable {
 
 struct Proxy {
     port: u16,
-    /// Any local process can reach a loopback port, so every URL carries this
-    /// secret first and requests without it are refused.
     token: String,
     table: Mutex<StreamTable>,
 }
@@ -204,13 +191,11 @@ fn proxy() -> Option<&'static Proxy> {
 }
 
 impl Proxy {
-    /// Where every local URL starts: the port and the secret.
     fn base(&self) -> String {
         format!("http://127.0.0.1:{}/{}", self.port, self.token)
     }
 }
 
-/// The request path after the secret, or None when the secret is missing or wrong.
 fn strip_token<'a>(path: &'a str, token: &str) -> Option<&'a str> {
     let rest = path.strip_prefix('/')?;
     let given = rest.get(..token.len())?;
@@ -219,7 +204,6 @@ fn strip_token<'a>(path: &'a str, token: &str) -> Option<&'a str> {
     (same && rest.starts_with('/')).then_some(rest)
 }
 
-/// Marks entries served as HLS playlists / plain pass-through instead of ranged media.
 const HLS: &str = "#hls";
 const PASS: &str = "#pass";
 
@@ -227,7 +211,6 @@ fn register(p: &Proxy, url: &str, len: Option<u64>, mime: &str) -> u64 {
     p.table.lock().register(url, len, mime)
 }
 
-/// Returns a local URL that serves `url` to mpv. Non-googlevideo URLs pass through.
 pub fn local_url(url: &str, len: Option<u64>, mime: &str) -> String {
     if !url.contains("googlevideo.com") {
         return url.to_string();
@@ -237,10 +220,6 @@ pub fn local_url(url: &str, len: Option<u64>, mime: &str) -> String {
     format!("{}/s/{id}", p.base())
 }
 
-/// Serves an HLS master playlist to mpv through the proxy. Every playlist and
-/// segment is fetched by the app (so it uses the app's network settings, e.g.
-/// IPv4 only, which the stream URLs are bound to), and variants taller than
-/// `max_height` (0 = no limit) are left out so mpv plays the chosen quality.
 pub fn local_hls(url: &str, max_height: u32, audio: Option<&str>) -> String {
     playback_hls(url, max_height, audio, false)
 }
@@ -259,8 +238,6 @@ pub(super) fn playback_hls(url: &str, max_height: u32, audio: Option<&str>, pref
     url
 }
 
-/// Serves a single HTTP(S) resource (such as a caption track) through the
-/// authenticated local proxy so mpv uses the app's configured SOCKS/HTTP proxy.
 pub fn local_pass(url: &str) -> String {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return url.to_string();
@@ -270,7 +247,6 @@ pub fn local_pass(url: &str) -> String {
     format!("{}/p/{id}", p.base())
 }
 
-/// Serves normalized VOD captions, falling back to the original track.
 pub(super) fn local_caption(url: &str) -> String {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return url.to_string();
@@ -280,7 +256,6 @@ pub(super) fn local_caption(url: &str) -> String {
     format!("{}/c/{id}.vtt", p.base())
 }
 
-// mpv can probe and reopen the same caption track; keep its ranges consistent.
 fn caption_body(id: u64, url: &str) -> Option<Arc<[u8]>> {
     type CaptionCache = VecDeque<(u64, Arc<[u8]>)>;
     static CACHE: Mutex<CaptionCache> = Mutex::new(VecDeque::new());
@@ -297,7 +272,6 @@ fn caption_body(id: u64, url: &str) -> Option<Arc<[u8]>> {
     let body: Arc<[u8]> = bytes.into();
     if body.len() <= MAX_CACHE {
         let mut cache = CACHE.lock();
-        // Another probe may have cached the track during the fetch.
         if let Some(old) = cache.iter().find(|(key, _)| *key == id).map(|(_, body)| body.clone()) {
             return Some(old);
         }
@@ -312,7 +286,6 @@ fn caption_body(id: u64, url: &str) -> Option<Arc<[u8]>> {
 }
 
 pub(super) fn hls_attr(line: &str, key: &str) -> Option<String> {
-    // match KEY= at an attribute boundary (so AUDIO= doesn't hit "VIDEO-RANGE=..."-like names)
     let mut search = line;
     loop {
         let i = search.find(&format!("{key}="))?;
@@ -328,10 +301,6 @@ pub(super) fn hls_attr(line: &str, key: &str) -> Option<String> {
     }
 }
 
-/// Reduces a master playlist to the one variant mpv should play (best fit for
-/// `max_height` and the codec preference) plus its default audio rendition.
-/// ffmpeg opens every playlist a master lists before starting, so serving the
-/// full master (often 30+ playlists) delays the start by many seconds.
 pub(super) fn select_master(text: &str, max_height: u32, audio_name: Option<&str>, prefer_avc: bool) -> Option<String> {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let mut header = Vec::new();
@@ -349,7 +318,6 @@ pub(super) fn select_master(text: &str, max_height: u32, audio_name: Option<&str
         } else if l.starts_with("#EXT-X-MEDIA") {
             medias.push(l);
         } else if l.starts_with("#EXT-X-I-FRAME-STREAM-INF") || !l.starts_with('#') {
-            // i-frame playlists aren't needed for playback
         } else {
             header.push(l);
         }
@@ -385,7 +353,6 @@ pub(super) fn select_master(text: &str, max_height: u32, audio_name: Option<&str
             .iter()
             .filter(|m| hls_attr(m, "TYPE").as_deref() == Some("AUDIO") && hls_attr(m, "GROUP-ID").as_deref() == Some(group.as_str()))
             .collect();
-        // the requested track, else the original, else the default, else the first
         let name_of = |m: &str| crate::api::streams::hls_media_name(m).unwrap_or_default();
         let audio = audio_name
             .and_then(|want| in_group.iter().find(|m| name_of(m) == want))
@@ -405,8 +372,6 @@ pub(super) fn select_master(text: &str, max_height: u32, audio_name: Option<&str
     Some(out)
 }
 
-/// Rewrites one playlist so all its URLs point back at the proxy. Whether a
-/// URI is another playlist or media is decided by the tag it belongs to.
 fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> String {
     let fragmented_mp4 = text.lines().any(|line| line.trim_start().starts_with("#EXT-X-MAP:"));
     let local = |u: &str, playlist: bool| -> String {
@@ -416,8 +381,6 @@ fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> Strin
         if playlist {
             format!("{}/h/{}.m3u8?max=0", p.base(), register(p, &url, None, HLS))
         } else {
-            // libavformat checks segment extensions against the detected
-            // container. YouTube often identifies the segment only by a number.
             let path = url.split(['?', '#']).next().unwrap_or(&url);
             let extension = path.rsplit('/').next().and_then(|s| s.rsplit_once('.')).map(|(_, ext)| ext);
             let ext = match extension {
@@ -429,7 +392,6 @@ fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> Strin
         }
     };
     let lines: Vec<&str> = text.lines().collect();
-    // which variants fit the quality limit (if none do, keep them all)
     let height_of = |l: &str| -> Option<u32> {
         let r = l.split("RESOLUTION=").nth(1)?.split(',').next()?;
         let (w, h) = r.split_once('x')?;
@@ -462,7 +424,6 @@ fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> Strin
             out.push('\n');
             continue;
         }
-        // tags carrying URIs: renditions / i-frame lists are playlists, EXT-X-MAP and keys are media
         if let Some(i) = t.find("URI=\"") {
             let rest = &t[i + 5..];
             if let Some(j) = rest.find('"') {
@@ -519,9 +480,6 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
         }
     }
     let Some(text) = text else {
-        // A DPI-shaped link can delay the TLS handshake past every retry. Let
-        // mpv's libcurl try the same playlist directly: its TLS fingerprint
-        // differs and it can succeed where our agent keeps timing out.
         write!(conn, "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
         return conn.flush();
     };
@@ -536,7 +494,6 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
     conn.flush()
 }
 
-/// Plain pass-through (HLS segments): forwards the request and streams the reply.
 fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>, head_only: bool) -> std::io::Result<()> {
     if matches!(range, None | Some((0, None))) && !head_only {
         if let Some((body, mime)) = take_opening(url) {
@@ -569,8 +526,6 @@ Connection: close
         }
     }
     let Some(r) = open_pass(url, range) else {
-        // Same fallback as for playlists: redirect the segment to mpv's
-        // libcurl instead of returning 502 when our agent cannot reach the CDN.
         write!(conn, "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
         return conn.flush();
     };
@@ -584,7 +539,6 @@ Connection: close
     let length = hdr("content-length");
     let can_have_body = status >= 200 && status != 204 && status != 304;
     let chunked = length.is_none() && can_have_body;
-    // where a resumed request has to end: YouTube refuses open-ended ranges
     let (start, end) = range.unwrap_or((0, None));
     let end = end.or_else(|| length.as_deref()?.parse::<u64>().ok().filter(|l| *l > 0).map(|l| start + l - 1));
     if let Some(l) = length {
@@ -610,10 +564,6 @@ Connection: close
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            // The upstream read failed part-way, typically because mpv paused with
-            // a full cache and stopped reading until the agent's body timeout (a
-            // total budget) ran out. A cut-off segment corrupts the picture until
-            // the video is reloaded, so carry on from the same byte instead.
             Err(e) => {
                 if crate::perf::on() {
                     eprintln!("[proxy] segment read error after {sent} bytes: {e}");
@@ -626,7 +576,6 @@ Connection: close
                 let whole = r.status().as_u16() == 200;
                 body = r.into_body().into_reader();
                 if whole {
-                    // the server ignored the range: skip what mpv already has
                     let skip = start + sent;
                     if std::io::copy(&mut (&mut body).take(skip), &mut std::io::sink())? < skip {
                         return Err(e);
@@ -636,8 +585,6 @@ Connection: close
             }
         };
         if chunked {
-            // ureq exposes the decoded body. Give libavformat an explicit end of
-            // segment while still forwarding bytes as soon as they arrive.
             write!(writer, "{n:x}\r\n")?;
             writer.write_all(&buf[..n])?;
             writer.write_all(b"\r\n")?;
@@ -653,7 +600,6 @@ Connection: close
     writer.flush()
 }
 
-/// Requests `url` (optionally a byte range), retrying a few times on errors.
 fn open_pass(url: &str, range: Option<(u64, Option<u64>)>) -> Option<ureq::http::Response<ureq::Body>> {
     for attempt in 0..3u64 {
         if attempt > 0 {
@@ -676,8 +622,6 @@ fn open_pass(url: &str, range: Option<(u64, Option<u64>)>) -> Option<ureq::http:
     None
 }
 
-/// The agent to fetch `url` with: over the address family a googlevideo URL was
-/// handed out to (it only plays from that address), else the current one.
 pub(crate) fn agent(url: &str) -> ureq::Agent {
     static AGENT: crate::api::http::NetworkAgent = crate::api::http::NetworkAgent::new();
     let settings = crate::store::settings_snapshot();
@@ -689,13 +633,10 @@ pub(crate) fn agent(url: &str) -> ureq::Agent {
             .http_status_as_error(false)
             .timeout_connect(Some(std::time::Duration::from_secs(3)))
             .timeout_recv_response(Some(std::time::Duration::from_secs(8)))
-            // Idle/read timeout, not a total-body budget: a slow but healthy
-            // segment can take minutes as long as bytes keep arriving.
             .timeout_per_read(Some(std::time::Duration::from_secs(10)))
     })
 }
 
-/// Learns the total size with a 1-byte request when the API didn't provide it.
 fn probe_len(url: &str) -> Option<u64> {
     let r = agent(url).get(url).header("User-Agent", crate::api::http::BROWSER_UA).header("Range", "bytes=0-0").call().ok()?;
     let cr = r.headers().get("content-range")?.to_str().ok()?.to_string();
@@ -761,7 +702,6 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         return match (id, url) {
             (Some(id), Some(url)) => match caption_body(id, &url) {
                 Some(body) => super::captions::write_http_response(&mut conn, &body, range, method == "HEAD"),
-                // A failed normalization fetch should not disable captions.
                 None => serve_pass(&mut conn, &url, range, method == "HEAD"),
             },
             _ => conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
@@ -841,7 +781,6 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
             let status = resp.as_ref().ok().map(|r| r.status().as_u16());
             match resp {
                 Ok(r) if r.status().as_u16() == 206 || r.status().as_u16() == 200 => {
-                    // Overlap the next request's setup with forwarding this body.
                     if r.status().as_u16() == 206 && chunk_end < end {
                         let start = chunk_end + 1;
                         let stop = chunk_end.saturating_add(CHUNK).min(end);
@@ -863,7 +802,6 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
                         if n == 0 {
                             break;
                         }
-                        // a write error means mpv closed the connection (e.g. it seeked)
                         if let Err(e) = conn.write_all(&buf[..n]) {
                             if crate::perf::on() {
                                 eprintln!("[proxy] client closed at {pos}: {e}");
@@ -874,9 +812,6 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
                     }
                     break;
                 }
-                // YouTube refuses some clients' stream URLs (the signed-in TV
-                // client's) for the first seconds after handing them out: keep
-                // asking at a short interval rather than backing off
                 _ if status == Some(403) && added.elapsed() < FRESH_URL_WAIT => {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
@@ -888,7 +823,6 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
             }
         }
         if pos <= chunk_end {
-            // upstream ended early; retry from where we are (but don't spin forever)
             stalls += 1;
             if stalls > 5 {
                 return Ok(());
@@ -898,13 +832,6 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
     conn.flush()
 }
 
-// ---- opening prefetch ----------------------------------------------------
-// mpv opens an HLS video one request at a time: the rendition playlists, then
-// the first segments of each rendition, each a fresh round trip to YouTube.
-// For the video being opened, the proxy fetches those in parallel as soon as
-// playback starts, and mpv's requests wait for (or take) the copies.
-
-/// A prefetched response body and its content type.
 type Body = (Arc<[u8]>, Arc<str>);
 
 enum Slot {
@@ -915,7 +842,6 @@ enum Slot {
 
 #[derive(Default)]
 struct Opening {
-    /// bumps with every new video so late downloads of the previous one are dropped
     generation: u64,
     slots: HashMap<String, Slot>,
     bytes: usize,
@@ -926,7 +852,6 @@ static OPENING_READY: parking_lot::Condvar = parking_lot::Condvar::new();
 const OPENING_SEGMENTS: usize = 3;
 const OPENING_LIMIT: usize = 32 << 20;
 
-/// Starts fetching what mpv will ask for first when it opens `master_url`.
 pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool, start: f64) {
     let generation = {
         let mut o = OPENING.lock();
@@ -937,7 +862,6 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
         o.generation
     };
     OPENING_READY.notify_all();
-    // copies mpv never asked for (it seeked away, or the video was left) don't stay in memory
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(60));
         let mut o = OPENING.lock();
@@ -961,7 +885,6 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
                 let text = fetch_text(&url);
                 finish(generation, &url, text.as_ref().map(|t| (Arc::<[u8]>::from(t.as_bytes()), Arc::from("application/vnd.apple.mpegurl"))));
                 let Some(text) = text else { return };
-                // byte-range playlists share one file: leave those to mpv
                 if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
                     return;
                 }
@@ -979,9 +902,6 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
     });
 }
 
-/// The init section and the segments mpv plays first from `start` seconds, in
-/// order. Opening a stream reads its first segment to learn the format, also
-/// when playback then starts further in, so that one is always included.
 fn opening_media(text: &str, start: f64) -> Vec<String> {
     let mut out = Vec::new();
     let mut segments = 0;
@@ -1054,8 +974,6 @@ fn finish(generation: u64, url: &str, body: Option<Body>) {
     OPENING_READY.notify_all();
 }
 
-/// The prefetched body of `url`, waiting while its download is still running.
-/// Each copy is handed out once: later requests (seeks back) go upstream.
 fn take_opening(url: &str) -> Option<Body> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
     let mut o = OPENING.lock();
@@ -1198,11 +1116,9 @@ mod live_hls_table_tests {
         let master_id = register(&p, master, None, HLS);
         let media_id = register(&p, media, None, HLS);
 
-        // Simulate 50 reloads of a 720-segment sliding DVR window (advancing 1 segment per reload).
         let mut reload0_seg0 = None;
         let mut reload0_seg1 = None;
         for reload in 0..50usize {
-            // Simulate mpv requesting the media playlist before rewriting it.
             assert_eq!(p.table.lock().get_url(media_id).as_deref(), Some(media));
             let mut playlist = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:5\n");
             for seg in reload..(reload + 720) {
@@ -1217,7 +1133,6 @@ mod live_hls_table_tests {
                 reload0_seg0 = lines.next().map(str::to_owned);
                 reload0_seg1 = lines.next().map(str::to_owned);
             } else if reload == 1 {
-                // Segments 1..719 were already registered, so seg 1 reuses its existing proxy URL.
                 let lines: Vec<&str> = rewritten.lines().filter(|l| l.contains("/p/")).collect();
                 assert_eq!(lines.len(), 720);
                 assert_eq!(Some(lines[0].to_string()), reload0_seg1);
@@ -1226,7 +1141,6 @@ mod live_hls_table_tests {
         }
 
         let mut table = p.table.lock();
-        // 2 HLS playlists + 720 initial segments + 49 newly arrived segments = 771 entries.
         assert_eq!(table.streams.len(), 771);
         let indexed: usize = table.by_key.values().map(HashMap::len).sum();
         assert_eq!(
@@ -1246,8 +1160,6 @@ mod live_hls_table_tests {
         let master_id = register(&p, master, None, HLS);
         let media_id = register(&p, media, None, HLS);
 
-        // Even if every reload produces 720 brand-new unique segment URLs (50 * 720 = 36,000 > MAX_ENTRIES),
-        // cleanup must stay bounded and NEVER evict the active HLS playlist entries.
         let mut last_seg_id = 0;
         for reload in 0..50usize {
             assert_eq!(p.table.lock().get_url(media_id).as_deref(), Some(media));
@@ -1290,10 +1202,8 @@ mod live_hls_table_tests {
                 format!("https://manifest.googlevideo.com/api/manifest/hls_playlist/old{i}.m3u8");
             stale_ids.push(register(&p, &url, None, HLS));
         }
-        // Keep the active playlist fresher than the oldest stale playlists.
         assert_eq!(p.table.lock().get_url(active_id).as_deref(), Some(active));
 
-        // Fill with non-HLS entries until eviction triggers.
         for seg in 0..MAX_ENTRIES {
             let url = format!("https://rr1.googlevideo.com/videoplayback/seg/{seg}.ts");
             register(&p, &url, None, PASS);
@@ -1396,7 +1306,6 @@ mod range_prefetch_tests {
     #[test]
     fn unknown_length_with_an_unreachable_upstream_is_502() {
         let proxy = proxy().unwrap();
-        // Bind and release a port so connections to it are refused.
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let id = register(proxy, &format!("http://127.0.0.1:{port}/gone"), None, "video/mp4");
         let mut client = TcpStream::connect(("127.0.0.1", proxy.port)).unwrap();
@@ -1421,7 +1330,6 @@ mod live_proxy_tests {
         (status, buf.len())
     }
 
-    /// A real video through the proxy: served with the secret, refused without it.
     #[test]
     #[ignore = "network"]
     fn serves_real_streams_only_with_the_secret() {
@@ -1437,7 +1345,6 @@ mod live_proxy_tests {
             let (status, n) = get(&url);
             eprintln!("{id}: {} via {} -> {status}, {n} bytes", info.source, &url[..url.len().min(90)]);
             assert!((200..300).contains(&status) && n > 0, "{id}: {status}");
-            // the same path without the secret
             let p = super::proxy().unwrap();
             let bare = url.replacen(&format!("/{}", p.token), "", 1);
             assert_eq!(get(&bare).0, 403);
@@ -1449,16 +1356,12 @@ mod live_proxy_tests {
         agent.get(url).call().unwrap().body_mut().read_to_string().unwrap()
     }
 
-    /// A 4K video (VID overrides it): its segments are bigger than the socket
-    /// buffers, so a reader that stops part-way also stops the upstream read.
     fn hls_4k_master() -> (String, String) {
         let id = std::env::var("VID").unwrap_or_else(|_| "LXb3EKWsInQ".into());
         let info = crate::api::streams::get_streams(&id).unwrap();
         (id, super::local_hls(info.hls_url.as_deref().expect("an HLS stream"), 2160, None))
     }
 
-    /// A reader that pauses part-way through a segment for longer than the
-    /// upstream body timeout still gets the whole segment.
     #[test]
     #[ignore = "network, ~45 s"]
     fn hls_segment_survives_a_paused_reader() {
@@ -1475,67 +1378,5 @@ mod live_proxy_tests {
         let rest = r.read_to_end(&mut slow);
         eprintln!("{id}: segment {} bytes, paused read got {} ({rest:?})", full.len(), slow.len());
         assert!(slow == full, "the paused read lost part of the segment");
-    }
-
-    /// End to end: mpv pauses for longer than the upstream body timeout while its
-    /// cache is full (so mid-segment), then plays on. The picture must keep going.
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[ignore = "network, macOS libmpv, ~90 s"]
-    fn mpv_plays_on_after_a_long_pause() {
-        use std::time::{Duration, Instant};
-        let (id, master) = hls_4k_master();
-        let log = std::env::temp_dir().join(format!("streamtube-pause-test-{}.log", std::process::id()));
-        let frames = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let counter = frames.clone();
-        let mpv = crate::player::mpv::Mpv::new(
-            &[
-                ("vo", "libmpv"),
-                ("ao", "null"),
-                ("hwdec", "auto-copy"),
-                ("config", "no"),
-                ("keep-open", "yes"),
-                ("cache", "yes"),
-                ("demuxer-max-bytes", "48MiB"),
-                ("demuxer-readahead-secs", "40"),
-                ("network-timeout", "20"),
-                ("log-file", log.to_str().unwrap()),
-            ],
-            move |ev| {
-                if matches!(ev, crate::player::mpv::MpvEvent::Frame) {
-                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            },
-        )
-        .expect("libmpv");
-        mpv.set_render_size(64, 36);
-        mpv.command_sync(&["loadfile", &master]).unwrap();
-        let time = || mpv.get_string("time-pos").and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
-        let until = |secs: f64, limit: u64| {
-            let end = Instant::now() + Duration::from_secs(limit);
-            while time() < secs && Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            time()
-        };
-        assert!(until(3.0, 60) >= 3.0, "playback did not start");
-        mpv.set("pause", "yes");
-        std::thread::sleep(Duration::from_secs(45));
-        let paused_at = time();
-        let before = frames.load(std::sync::atomic::Ordering::Relaxed);
-        mpv.set("pause", "no");
-        // play well past what the cache held when the pause began
-        let reached = until(paused_at + 45.0, 120);
-        let after = frames.load(std::sync::atomic::Ordering::Relaxed) - before;
-        drop(mpv);
-        let log_text = std::fs::read_to_string(&log).unwrap_or_default();
-        let broken = log_text
-            .lines()
-            .filter(|l| l.contains("Error while decoding") || l.contains("Invalid frame marker") || l.contains("video EOF"))
-            .count();
-        eprintln!("{id}: paused at {paused_at:.1}s, reached {reached:.1}s, {after} frames after resuming, {broken} decode-error/EOF lines, log {}", log.display());
-        assert!(reached >= paused_at + 45.0, "playback stopped at {reached:.1}s");
-        assert_eq!(broken, 0, "the video broke after the pause, see {}", log.display());
-        assert!(after > 45 * 20, "only {after} video frames in 45 s after resuming");
     }
 }

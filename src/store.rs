@@ -1,4 +1,3 @@
-//! Persistent storage: settings (JSON) + SQLite for subscriptions, history, playlists, caches.
 use crate::api::types::VideoItem;
 use crate::i18n::AppLanguage;
 use anyhow::Result;
@@ -10,13 +9,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Interface scale (1.0 = 100%): smallest, largest, step and default.
 pub const UI_SCALE_MIN: f32 = 0.5;
 pub const UI_SCALE_MAX: f32 = 1.5;
 pub const UI_SCALE_STEP: f32 = 0.05;
 pub const UI_SCALE_DEFAULT: f32 = 1.0;
 
-/// `cur` snapped to the `UI_SCALE_STEP` grid, moved `steps`, clamped to [UI_SCALE_MIN, UI_SCALE_MAX].
 pub fn ui_scale_step(cur: f32, steps: i32) -> f32 {
     let step_percent = (UI_SCALE_STEP * 100.0).round() as i32;
     let percent = (cur * 100.0).round() as i32;
@@ -32,7 +29,6 @@ pub const UP_NEXT_THUMBNAIL_SIZES: &[(u32, &str)] = &[(128, "Small"), (DEFAULT_U
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    // Appearance
     pub theme: String,
     pub app_language: AppLanguage,
     pub accent: u32,
@@ -40,17 +36,13 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     pub grid_columns: u32,
     pub up_next_thumbnail_width: u32,
-    // Region
     pub region: String,
     pub language: String,
     pub original_video_titles: bool,
-    // Backend
     pub stream_backend: String,
-    /// Linux: "auto", "x11" or "wayland" (see display.rs)
     pub display_server: String,
     pub ytdlp_path: String,
     pub proxy: String,
-    // Player
     pub theater_mode: bool,
     pub theater_full_height: bool,
     pub pip_always_on_top: bool,
@@ -58,35 +50,29 @@ pub struct Settings {
     pub codec_pref: String,
     pub default_speed: f64,
     pub remember_speed_per_channel: bool,
-    /// start the next video at the speed last picked
     pub remember_speed: bool,
     pub last_speed: Option<f64>,
     pub autoplay_next: bool,
     pub resume_playback: bool,
     pub volume: f64,
     pub hwdec: bool,
-    /// render video at its native size instead of downscaling it to the player
     pub full_resolution: bool,
     pub audio_only: bool,
     pub captions_enabled: bool,
     pub captions_lang: String,
     pub loop_video: bool,
     pub seek_step: f64,
-    // SponsorBlock / DeArrow / RYD
     pub sponsorblock: bool,
     pub sponsorblock_server: String,
-    /// category -> "skip" | "ask" | "show" | "off"
     pub sb_actions: HashMap<String, String>,
     pub sb_min_duration: f64,
     pub sb_notify: bool,
     pub dearrow_titles: bool,
     pub dearrow_thumbnails: bool,
     pub ryd: bool,
-    // Distraction-free / content filtering
     pub hide_shorts: bool,
     pub hide_live: bool,
     pub hide_upcoming: bool,
-    /// leave out videos only channel members can watch (#327)
     pub hide_members_only: bool,
     pub hide_comments: bool,
     pub hide_related: bool,
@@ -98,62 +84,41 @@ pub struct Settings {
     pub hide_chapters: bool,
     pub hide_explore: bool,
     pub blocked_keywords: Vec<String>,
-    /// (channel_id, name)
     pub blocked_channels: Vec<(String, String)>,
-    /// (video_id, title) hidden via "Not interested"
     pub hidden_videos: Vec<(String, String)>,
-    /// draw a × on video cards that hides the video, like "Not interested"
     pub hide_button_on_cards: bool,
-    // Privacy
     pub history_enabled: bool,
     pub search_history_enabled: bool,
-    /// look for a new version on GitHub at startup
     pub check_updates: bool,
-    // Subscriptions
     pub feed_source: String,
     pub feed_include_shorts: bool,
     pub feed_include_live: bool,
-    // Downloads / external
     pub download_dir: String,
-    /// The user picked (or accepted) the download folder; until then the first download asks.
     pub download_dir_chosen: bool,
     pub download_format: String,
-    /// File name for downloads, with {title}, {channel} and {id}; empty is "{title} [{id}]"
     pub download_name: String,
     pub external_player: String,
-    // appearance / player customization
     pub ui_scale: f32,
     pub density: String,
     pub thumb_radius: f32,
     pub caption_size: u32,
     pub caption_background: bool,
-    /// "sans", "serif", "mono" or "casual"
     pub caption_font: String,
-    /// 0xRRGGBB
     pub caption_color: u32,
-    /// percent
     pub caption_opacity: u32,
     pub caption_bg_color: u32,
     pub caption_bg_opacity: u32,
-    /// edge around the text when there's no background:
-    /// "outline-shadow", "outline", "shadow" or "none"
     pub caption_edge: String,
     pub controls_hide_ms: u64,
     pub show_storyboard: bool,
-    // SponsorBlock account (private ID, used for voting)
     pub sb_user_id: String,
-    // Premium-style features
     pub show_heatmap: bool,
     pub jump_ahead: bool,
     pub enhanced_bitrate: bool,
-    /// Connect to YouTube over IPv4 only. Many ISPs' IPv6 ranges get the
-    /// "confirm you're not a bot" wall while IPv4 from the same line doesn't.
     pub ipv4_only: bool,
     pub background_play: bool,
     pub independent_tab_playback: bool,
-    /// keep playing in the mini player when leaving a video page or closing its tab
     pub miniplayer_on_leave: bool,
-    // Tweaks (from YouTube patch sets like Morphe/ReVanced)
     pub ambient_mode: bool,
     pub shorts_in_player: bool,
     pub shorts_autoadvance: bool,
@@ -164,35 +129,22 @@ pub struct Settings {
     pub shorts_show_dislike: bool,
     pub remember_quality: bool,
     pub exit_fullscreen_at_end: bool,
-    /// "light" | "default" | "strong": gradient behind the player controls
     pub controls_shade: String,
     pub double_click_fullscreen: bool,
     pub original_audio: bool,
-    /// play a muted preview when the pointer rests on a thumbnail
     pub hover_preview: bool,
-    /// show archived annotations (notes and links YouTube removed in 2019)
     pub annotations: bool,
-    /// crop or zoom of the picture, a value of `player::aspect::MODES` ("original", "auto", "21:9"...)
     pub aspect_mode: String,
-    /// keep page scrollbars on screen instead of showing them on hover
     pub always_scrollbars: bool,
     pub middle_click_scroll: bool,
-    /// glide the page after each mouse-wheel notch or scroll key instead of jumping a step
     pub smooth_scrolling: bool,
-    /// show the video title in the upper-left corner of the player when controls are visible
     pub show_player_title: bool,
-    /// group subscriptions feed videos into day buckets (Today, Yesterday, ...)
     pub feed_group_by_day: bool,
-    /// audio equalizer preset ("flat", "bass", "voice", "treble", "warm")
     pub eq_preset: String,
-    /// turn loud videos down to YouTube's static loudness reference
     pub normalize_volume: bool,
-    /// keep the tab bar visible even when only one tab is open
     pub always_show_tab_bar: bool,
-    /// hide local playlists in the "Save to playlist" menu when signed in (#335)
     #[serde(default)]
     pub only_youtube_playlists_in_save: bool,
-    /// delete the downloaded installer/package after updating
     pub delete_installer_after_update: bool,
 }
 
@@ -343,10 +295,6 @@ fn settings_file() -> PathBuf {
     data_dir().join("settings.json")
 }
 
-/// Settings live in settings.json (written atomically) and are mirrored into the
-/// database. The file is read first, so a damaged or replaced database never
-/// takes the settings with it, and a field that no longer parses (a type changed
-/// between versions) only resets that one field instead of all of them.
 fn load_settings() -> Settings {
     let from_file = std::fs::read_to_string(settings_file())
         .ok()
@@ -360,14 +308,12 @@ fn load_settings() -> Settings {
     });
     let Some(raw) = raw else { return Settings::default() };
     let s = settings_from_value(raw);
-    // the file is the copy that survives; write it the first time
     if !settings_file().exists() {
         let _ = write_settings_file(&s);
     }
     s
 }
 
-/// Builds settings from stored JSON, keeping every field that parses.
 pub(crate) fn settings_from_value(raw: serde_json::Value) -> Settings {
     if let Ok(s) = serde_json::from_value::<Settings>(raw.clone()) {
         return s;
@@ -382,7 +328,6 @@ pub(crate) fn settings_from_value(raw: serde_json::Value) -> Settings {
         }
         let prev = merged.insert(k.clone(), v);
         if serde_json::from_value::<Settings>(serde_json::Value::Object(merged.clone())).is_err() {
-            // this field doesn't fit the current type: keep the default
             if let Some(p) = prev {
                 merged.insert(k, p);
             }
@@ -410,7 +355,6 @@ fn normalize_settings(s: &mut Settings) {
             s.default_quality = 1080;
         }
     }
-    // a stored 0 means unset; reset to 100% before clamping
     if s.ui_scale == 0.0 {
         s.ui_scale = UI_SCALE_DEFAULT;
     }
@@ -439,8 +383,6 @@ pub(crate) fn history_recording_revision() -> Option<u64> {
 }
 
 pub fn update_settings(f: impl FnOnce(&mut Settings)) {
-    // one writer at a time, so two quick changes from different threads
-    // can't both start from the same old copy and drop one of them
     static WRITE: Mutex<()> = Mutex::new(());
     let _w = WRITE.lock();
     let mut s = (*settings_snapshot()).clone();
@@ -454,7 +396,6 @@ pub fn update_settings(f: impl FnOnce(&mut Settings)) {
     *current = Arc::new(s);
 }
 
-/// Whether mpv can use this proxy itself (it only speaks HTTP proxies).
 pub fn mpv_http_proxy(p: &str) -> bool {
     let p = p.trim().to_ascii_lowercase();
     p.starts_with("http://") || p.starts_with("https://")
@@ -465,10 +406,6 @@ pub fn proxy_setting() -> Option<String> {
     (!p.trim().is_empty()).then_some(p)
 }
 
-/// The profile holds the sign-in (OAuth tokens and Google cookies), so on Linux and
-/// macOS only its owner may open it: the folder is 0700 and the files already in it
-/// 0600. Windows keeps %APPDATA% per user already.
-#[cfg(unix)]
 fn make_private(dir: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
@@ -481,12 +418,6 @@ fn make_private(dir: &std::path::Path) {
     }
 }
 
-#[cfg(not(unix))]
-fn make_private(_dir: &std::path::Path) {}
-
-/// The "Data" folder next to the executable, when a `portable.txt` sits beside it.
-/// (The release zip's `streamtube.portable` only tells the updater how the app
-/// was installed; it doesn't move the profile.)
 #[cfg_attr(test, allow(dead_code))]
 pub fn portable_data_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -497,14 +428,12 @@ pub fn portable_data_dir() -> Option<PathBuf> {
 pub fn data_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        // a separate profile (portable use, clean test runs)
         if let Some(d) = std::env::var_os("STREAMTUBE_DATA_DIR").filter(|d| !d.is_empty()) {
             let d = PathBuf::from(d);
             let _ = std::fs::create_dir_all(&d);
             make_private(&d);
             return d;
         }
-        // tests never touch the real profile
         #[cfg(test)]
         {
             let d = std::env::temp_dir().join(format!("streamtube-test-{}", std::process::id()));
@@ -521,25 +450,18 @@ pub fn data_dir() -> PathBuf {
 
 #[cfg(not(test))]
 fn system_data_dir() -> PathBuf {
-    // portable mode (#371): with a portable.txt next to the executable, everything
-    // stays in a "Data" folder beside it, so the folder can move between drives
-    // and computers
     if let Some(d) = portable_data_dir() {
         let _ = std::fs::create_dir_all(&d);
         return d;
     }
     let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
     let d = base.join("StreamTube");
-    // carry over data from the app's previous name
     let old = base.join("Ferrotube");
     if !d.exists() && old.exists() {
         let _ = std::fs::rename(&old, &d);
     }
     let _ = std::fs::create_dir_all(&d);
     make_private(&d);
-    // A -wal/-shm left without its database belongs to some other copy of it;
-    // SQLite would replay it onto whatever database is put there next and
-    // damage it, so drop it before anything opens the database.
     if !d.join("streamtube.db").exists() {
         let _ = std::fs::remove_file(d.join("streamtube.db-wal"));
         let _ = std::fs::remove_file(d.join("streamtube.db-shm"));
@@ -565,16 +487,11 @@ const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value
      CREATE TABLE IF NOT EXISTS channel_speed (channel_id TEXT PRIMARY KEY, speed REAL NOT NULL);
      CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);";
 
-/// Opens the database and checks it. A damaged one (its pages no longer agree
-/// with each other, so lookups can return another row's data) is rebuilt from
-/// every row that can still be read, and the damaged file is kept beside it.
 fn open_checked(path: &std::path::Path) -> Connection {
     let conn = Connection::open(path).expect("open db");
     if !check_says_damaged(conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))) {
         return conn;
     }
-    // Another copy of the app has the database open: moving the file away under it
-    // would split its writes from ours. Repair at the next start instead.
     if crate::links::other_instance_running() {
         eprintln!("streamtube: the database failed its check; it is repaired when no other copy is running");
         return conn;
@@ -599,7 +516,6 @@ fn open_checked(path: &std::path::Path) -> Connection {
         let _ = std::fs::remove_file(&fresh);
         return reopen("couldn't move the damaged database aside");
     }
-    // A -wal left in place would be replayed onto the rebuilt database and damage it.
     for ext in ["-wal", "-shm"] {
         let from = side(path, ext);
         if from.exists() && std::fs::rename(&from, side(&damaged, ext)).is_err() {
@@ -622,8 +538,6 @@ fn open_checked(path: &std::path::Path) -> Connection {
     Connection::open(path).expect("open db")
 }
 
-/// Whether the result of `PRAGMA quick_check` means the file is damaged. A check
-/// that couldn't run (the database is busy or locked by another copy) says nothing.
 fn check_says_damaged(result: rusqlite::Result<String>) -> bool {
     match result {
         Ok(r) => r != "ok",
@@ -649,9 +563,6 @@ fn rebuild_into(old: &Connection, fresh: &std::path::Path) -> Result<()> {
         drop(st);
         let marks = vec!["?"; n].join(",");
         let insert = format!("INSERT OR IGNORE INTO \"{t}\"({}) VALUES ({marks})", cols.join(","));
-        // Walk the table itself in rowid order (not an index: a damaged index points
-        // keys at the wrong rows). When a page can't be read, start again a little
-        // past the last good row, so one bad page doesn't lose everything after it.
         let select = format!("SELECT rowid, * FROM \"{t}\" NOT INDEXED WHERE rowid > ?1 ORDER BY rowid");
         let mut after = i64::MIN;
         let mut skip = 1i64;
@@ -677,7 +588,6 @@ fn rebuild_into(old: &Connection, fresh: &std::path::Path) -> Result<()> {
             if finished {
                 break;
             }
-            // jump over the unreadable part, further each time it fails again
             skip = if progressed { 1 } else { skip.saturating_mul(4) };
             after = after.saturating_add(skip);
             tries += 1;
@@ -691,12 +601,9 @@ fn db() -> &'static Mutex<Connection> {
     static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
     DB.get_or_init(|| {
         let conn = open_checked(&data_dir().join("streamtube.db"));
-        // WAL mode is crash-safe with synchronous=NORMAL and avoids an fsync
-        // on every 5-second playback progress save.
         conn.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {TABLES}"))
         .expect("init db");
         migrate_history_sync(&conn);
-        // built-in playlists
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM playlists WHERE protected=1", [], |r| r.get(0))
             .unwrap_or(0);
@@ -732,8 +639,6 @@ fn save_setting_json<T: Serialize>(key: &str, v: &T) -> Result<()> {
     Ok(())
 }
 
-/// Moves on every write that can change what the sidebar lists (subscriptions,
-/// playlists), so readers can cache those queries.
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn generation() -> u64 {
@@ -751,8 +656,6 @@ pub fn kv_get(key: &str) -> Option<String> {
 pub fn kv_set(key: &str, v: &str) {
     let _ = save_setting_json(key, &v);
 }
-
-// ───────────────────────── subscriptions & profiles ─────────────────────────
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Subscription {
@@ -842,8 +745,6 @@ pub fn set_profile_channel(profile_id: i64, channel_id: &str, member: bool) {
     };
 }
 
-// ───────────────────────── feed cache ─────────────────────────
-
 pub fn feed_cache_get(channel_id: &str) -> Option<(Vec<VideoItem>, i64)> {
     let conn = db().lock();
     conn.query_row(
@@ -865,8 +766,6 @@ pub fn feed_cache_put(channel_id: &str, videos: &[VideoItem]) {
         );
     }
 }
-
-// ───────────────────────── history ─────────────────────────
 
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -898,9 +797,6 @@ pub fn history_add(v: &VideoItem) {
     }
 }
 
-/// Fills in a history entry saved before its details were known (a Short from
-/// the Shorts feed has no title until its page loads), keeping when it was
-/// watched. Entries that already have a title are left alone.
 pub fn history_fill_details(v: &VideoItem) {
     if !settings_snapshot().history_enabled || v.title.is_empty() {
         return;
@@ -956,10 +852,6 @@ pub fn history_progress(video_id: &str, progress: f64, duration: f64) {
     }
 }
 
-/// Like `history_progress`, on a background thread: the player saves progress every
-/// few seconds, and a slow disk must not stall the UI thread (it draws the video).
-/// Writes keep their order; with `wait`, this returns once the write (and every
-/// one queued before it) is done.
 pub fn history_progress_queued(video_id: &str, progress: f64, duration: f64, wait: bool) {
     type Job = (String, f64, f64, Option<std::sync::mpsc::Sender<()>>);
     static WORKER: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
@@ -998,7 +890,6 @@ pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
     .filter_map(Result::ok)
     .filter_map(|(j, t, p, d)| {
         let mut v: VideoItem = serde_json::from_str(&j).ok()?;
-        // entries saved before names were kept on one line
         crate::api::json::one_line(&mut v.title);
         crate::api::json::one_line(&mut v.channel_name);
         Some(HistoryEntry { video: v, watched_at: t, progress: p, duration: d })
@@ -1008,7 +899,6 @@ pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
     .collect()
 }
 
-/// video_id -> (progress, duration)
 pub fn progress_map() -> HashMap<String, (f64, f64)> {
     let conn = db().lock();
     let mut st = conn.prepare("SELECT video_id, progress, duration FROM history").unwrap();
@@ -1018,14 +908,10 @@ pub fn progress_map() -> HashMap<String, (f64, f64)> {
         .collect()
 }
 
-/// A video counts as watched once 90% of its length has played. A video with
-/// no known length (a live stream, or metadata that never arrived) never does.
 pub fn is_watched(progress: f64, duration: f64) -> bool {
     duration.is_finite() && duration > 0.0 && progress.is_finite() && progress >= duration * 0.9
 }
 
-/// IDs of watched videos, for "Remove watched" in the queue. Reading the
-/// history table can take a moment, so callers do this off the UI thread.
 pub fn watched_ids() -> HashSet<String> {
     let conn = db().lock();
     let mut st = conn
@@ -1125,9 +1011,6 @@ fn merge_remote_history(
                 .is_some_and(|(remote, previous)| (remote.seconds - previous).abs() >= remote.precision);
             let still_removed = removed && !remote_changed;
 
-            // Watchtime pings from this device can show up in YouTube's history
-            // late, rounded, or shifted back by a few seconds. Don't mistake
-            // those echoes for playback on another device.
             let settled_echo_window = remote_observed_at > local_at
                 && requested_at.saturating_sub(local_at) >= LOCAL_ECHO_WINDOW_MS;
             let local_echo = entry.progress.zip(local_progress).is_some_and(|(remote, position)| {
@@ -1148,8 +1031,6 @@ fn merge_remote_history(
 
             let accepted = (!still_removed).then_some(()).and_then(|()| {
                 entry.progress.filter(|remote| {
-                    // Without a prior server observation, its age is unknown. Keep
-                    // meaningful local progress until the server position changes.
                     local_progress.is_none_or(|position| {
                         (position == 0.0 && local_at == 0 && previous_remote.is_none())
                             || (remote_changed
@@ -1175,7 +1056,6 @@ fn merge_remote_history(
             }
             let json = serde_json::to_string(&entry.video)?;
             let duration = entry.video.duration_secs.unwrap_or(0) as f64;
-            // History responses are ordered but don't give a per-video date.
             let watched_at = requested_at / 1000 - (offset + index) as i64;
             save.execute(params![id, json, watched_at, accepted.map(|p| p.seconds), duration])?;
         }
@@ -1308,13 +1188,10 @@ mod history_merge_tests {
         conn.execute_batch(TABLES).unwrap();
         merge_remote_history(&mut conn, "web", &[entry(Some(60.0))], None, NOW, 0).unwrap();
 
-        // User watches locally from 60s to 600s and pauses.
         for t in [65.0, 200.0, 420.0, 600.0] {
             write_local_progress(&mut conn, VIDEO_ID, t, 600.0, NOW + 10_000).unwrap();
         }
 
-        // After the 30s grace period, YouTube first reflects an older ping (420s),
-        // then catches up to 595s (shifted back a few seconds). Neither should rewind.
         merge_remote_history(&mut conn, "web", &[entry(Some(420.0))], None, NOW + 70_000, 0).unwrap();
         assert_eq!(progress(&conn), Some(600.0));
 
@@ -1347,11 +1224,9 @@ mod history_merge_tests {
         write_local_progress(&mut conn, VIDEO_ID, 630.0, 1200.0, NOW + 10_000).unwrap();
         write_local_progress(&mut conn, VIDEO_ID, 600.0, 1200.0, NOW + 12_000).unwrap();
 
-        // Echo of the earlier 630s ping must not push the paused player forward.
         merge_remote_history(&mut conn, "web", &[entry(Some(630.0))], None, NOW + 70_000, 0).unwrap();
         assert_eq!(progress(&conn), Some(600.0));
 
-        // Watching further on another device (900s) is accepted immediately.
         merge_remote_history(&mut conn, "web", &[entry(Some(900.0))], None, NOW + 130_000, 0).unwrap();
         assert_eq!(progress(&conn), Some(900.0));
     }
@@ -1365,11 +1240,9 @@ mod history_merge_tests {
         write_local_progress(&mut conn, VIDEO_ID, 100.0, 600.0, NOW + 5_000).unwrap();
         write_local_progress(&mut conn, VIDEO_ID, 150.0, 600.0, NOW + 10_000).unwrap();
 
-        // Delayed echo of our local watch between 100s and 150s must not rewind.
         merge_remote_history(&mut conn, "web", &[entry(Some(130.0))], None, NOW + 70_000, 0).unwrap();
         assert_eq!(progress(&conn), Some(150.0));
 
-        // Watching ahead on another device to 400s is accepted.
         merge_remote_history(&mut conn, "web", &[entry(Some(400.0))], None, NOW + 130_000, 0).unwrap();
         assert_eq!(progress(&conn), Some(400.0));
     }
@@ -1383,14 +1256,10 @@ mod history_merge_tests {
         write_local_progress(&mut conn, VIDEO_ID, 65.0, 600.0, NOW + 5_000).unwrap();
         write_local_progress(&mut conn, VIDEO_ID, 600.0, 600.0, NOW + 10_000).unwrap();
 
-        // Two hours pass with no sync (e.g., app closed): the first sync seeing a stale
-        // 420s echo still must not overwrite local progress.
         let two_hours = 2 * 60 * 60 * 1000;
         merge_remote_history(&mut conn, "web", &[entry(Some(420.0))], None, NOW + two_hours, 0).unwrap();
         assert_eq!(progress(&conn), Some(600.0));
 
-        // Once the server state has been observed and the echo window has elapsed,
-        // a genuine restart on another device (80s) is accepted.
         merge_remote_history(&mut conn, "web", &[entry(Some(80.0))], None, NOW + two_hours + 60_000, 0).unwrap();
         assert_eq!(progress(&conn), Some(80.0));
     }
@@ -1414,8 +1283,6 @@ mod history_merge_tests {
     }
 }
 
-// ───────────────────────── search history ─────────────────────────
-
 pub fn search_history_add(q: &str) {
     if crate::incognito::active() || !settings_snapshot().search_history_enabled || q.trim().is_empty() {
         return;
@@ -1437,8 +1304,6 @@ pub fn search_history(prefix: &str, limit: usize) -> Vec<String> {
         .collect()
 }
 
-/// Adds searches made on other devices without moving existing entries;
-/// `at` is when they should sort (older than anything searched here).
 pub fn search_history_merge_remote(q: &str, at: i64) -> bool {
     if crate::incognito::active() || !settings_snapshot().search_history_enabled || q.trim().is_empty() {
         return false;
@@ -1453,8 +1318,6 @@ pub fn search_history_remove(q: &str) {
 pub fn search_history_clear() {
     let _ = db().lock().execute("DELETE FROM search_history", []);
 }
-
-// ───────────────────────── local playlists ─────────────────────────
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalPlaylist {
@@ -1557,7 +1420,6 @@ pub fn playlist_contains(id: i64, video_id: &str) -> bool {
         .is_some()
 }
 
-/// Moves an item up (-1) or down (+1).
 pub fn playlist_move(id: i64, video_id: &str, delta: i64) {
     let items = playlist_items(id);
     let Some(idx) = items.iter().position(|v| v.id == video_id) else { return };
@@ -1607,8 +1469,6 @@ pub fn is_playlist_saved(id: &str) -> bool {
         .is_some()
 }
 
-// ───────────────────────── per-channel speed ─────────────────────────
-
 pub fn channel_speed(channel_id: &str) -> Option<f64> {
     if crate::incognito::active() {
         return None;
@@ -1638,9 +1498,6 @@ pub fn clear_channel_speed(channel_id: &str) {
     let _ = db().lock().execute("DELETE FROM channel_speed WHERE channel_id=?1", [channel_id]);
 }
 
-// ───────────────────────── content filter ─────────────────────────
-
-/// Returns true if the video should be hidden according to filtering settings.
 pub fn is_filtered(v: &VideoItem, s: &Settings) -> bool {
     if s.hide_shorts && v.is_short {
         return true;
@@ -1671,13 +1528,10 @@ pub fn is_filtered(v: &VideoItem, s: &Settings) -> bool {
     false
 }
 
-/// Whether "Block channel" was used on this channel: its cards leave the feed
-/// and the search results, the way its videos do.
 pub fn is_blocked_channel(channel_id: &str, s: &Settings) -> bool {
     s.blocked_channels.iter().any(|(id, _)| id == channel_id)
 }
 
-/// Local like state of a video: 1 liked, -1 disliked, 0 none.
 pub fn rating(video_id: &str) -> i8 {
     if crate::incognito::active() {
         return 0;
@@ -1758,7 +1612,6 @@ mod settings_tests {
             "hide_shorts": true,
             "blocked_keywords": ["spoiler"],
             "sb_actions": { "sponsor": "ask" },
-            // wrong type, e.g. from another version
             "default_quality": "high",
             "not_a_setting": 1
         });
@@ -1783,11 +1636,9 @@ mod settings_tests {
             }
             c.execute("INSERT INTO subscriptions VALUES ('UC1', 'One', NULL, 1)", []).unwrap();
         }
-        // scribble over a page in the middle of the file, as a damaged write would
         {
             use std::io::{Seek, SeekFrom, Write};
             let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            // the header of a page in the middle of the kv table
             f.seek(SeekFrom::Start(4096 * 6)).unwrap();
             f.write_all(&[0xAB; 64]).unwrap();
         }
@@ -1813,8 +1664,6 @@ mod settings_tests {
         assert!(!check_says_damaged(fail(rusqlite::ffi::SQLITE_LOCKED)));
     }
 
-    /// A damaged database left with its -wal (the app was closed mid-session): the
-    /// rebuilt file must not get the old journal replayed onto it.
     #[test]
     fn damaged_database_with_its_journal_is_rebuilt() {
         let dir = std::env::temp_dir().join(format!("st-rebuild-wal-{}", std::process::id()));
@@ -1834,7 +1683,6 @@ mod settings_tests {
             for i in 0..50 {
                 c.execute("INSERT INTO history(video_id, json, watched_at) VALUES (?1, '{}', ?2)", params![format!("v{i}"), i]).unwrap();
             }
-            // copy the files as they are on disk while the connection still has them open
             for ext in ["", "-wal"] {
                 std::fs::copy(live.join(format!("streamtube.db{ext}")), dir.join(format!("streamtube.db{ext}"))).unwrap();
             }
@@ -1890,8 +1738,6 @@ mod progress_queue_tests {
             history_progress_queued(&v.id, i as f64, 100.0, false);
         }
         history_progress_queued(&v.id, 77.0, 100.0, true);
-        // `wait` gives up after 5 s so shutdown can't hang; on a busy CI runner other
-        // tests can hold the database longer than that, so give the worker more time here
         let read = || history_list("", 500).into_iter().find(|h| h.video.id == v.id).map(|h| h.progress);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while read() != Some(77.0) && std::time::Instant::now() < deadline {
