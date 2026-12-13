@@ -7,6 +7,7 @@ use rune::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 pub enum TrayCommand {
     Show(Option<String>),
     TogglePause,
+    HostLost,
     Quit,
 }
 
@@ -70,11 +71,23 @@ pub fn sync_enabled() {
             "quit" => emit(AppEvent::Tray(TrayCommand::Quit)),
             _ => {}
         },
+        TrayEvent::HostChanged(shown) => {
+            if !shown {
+                emit(AppEvent::Tray(TrayCommand::HostLost));
+            }
+        }
         _ => {}
     }) {
         Ok(tray) => *slot = Some(tray),
         Err(e) => eprintln!("[tray] unavailable: {e}"),
     }
+}
+
+pub fn is_host_shown() -> bool {
+    TRAY
+        .lock()
+        .as_ref()
+        .is_some_and(|t| t.host_shown() == Some(true))
 }
 
 pub fn update_icon(accent: u32) {

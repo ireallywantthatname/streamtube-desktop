@@ -379,6 +379,7 @@ pub struct AppState {
     pub viewport: (f32, f32),
     pub scale_factor: f32,
     pub flushed_on_exit: bool,
+    pub hidden_to_tray: bool,
     pub browser_signin_busy: bool,
     pub browser_signin_cancel: Arc<AtomicBool>,
     pub browser_signin_ready: Arc<AtomicBool>,
@@ -480,6 +481,7 @@ impl AppState {
             viewport: (1440.0, 900.0),
             scale_factor: 1.0,
             flushed_on_exit: false,
+            hidden_to_tray: false,
             browser_signin_busy: false,
             browser_signin_cancel: Arc::new(AtomicBool::new(false)),
             browser_signin_ready: Arc::new(AtomicBool::new(false)),
@@ -842,7 +844,8 @@ impl AppState {
         }
     }
 
-    pub fn show_main_window(&self, token: Option<String>) {
+    pub fn show_main_window(&mut self, token: Option<String>) {
+        self.hidden_to_tray = false;
         if let Some(h) = &self.app_handle {
             match token {
                 Some(tok) if !tok.is_empty() => h.activate(tok),

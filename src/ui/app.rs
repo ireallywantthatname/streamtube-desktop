@@ -158,13 +158,16 @@ pub fn on_window_geometry(s: &mut AppState, geom: WindowGeometry, _tx: &mut Tx) 
 pub fn on_close_request(s: &mut AppState, tx: &mut Tx) -> CloseResponse {
     if store::settings_snapshot().minimize_to_tray {
         crate::tray::sync_enabled();
-        s.hide_main_window();
-        CloseResponse::Defer
-    } else {
-        flush_on_exit(s, tx);
-        tx.quit();
-        CloseResponse::Close
+        if crate::tray::is_host_shown() {
+            s.hidden_to_tray = true;
+            s.hide_main_window();
+            return CloseResponse::Defer;
+        }
     }
+    s.hidden_to_tray = false;
+    flush_on_exit(s, tx);
+    tx.quit();
+    CloseResponse::Close
 }
 
 pub fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
@@ -192,6 +195,11 @@ pub fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
                 match cmd {
                     TrayCommand::Show(token) => s.show_main_window(token),
                     TrayCommand::TogglePause => s.player_mut().toggle_pause(),
+                    TrayCommand::HostLost => {
+                        if s.hidden_to_tray {
+                            s.show_main_window(None);
+                        }
+                    }
                     TrayCommand::Quit => {
                         flush_on_exit(s, tx);
                         tx.quit();
@@ -2948,5 +2956,53 @@ mod shortcut_tests {
         assert!(rt.find("dl-tool-dialog").is_some());
         assert!(rt.find("dl-tool-yes").is_some());
         assert!(rt.find("dl-tool-360").is_some());
+    }
+
+    struct TrayTestGuard {
+        prev_minimize_to_tray: bool,
+    }
+
+    impl TrayTestGuard {
+        fn new(minimize_to_tray: bool) -> Self {
+            let prev_minimize_to_tray = crate::store::settings_snapshot().minimize_to_tray;
+            crate::store::update_settings(|st| {
+                st.minimize_to_tray = minimize_to_tray;
+            });
+            Self { prev_minimize_to_tray }
+        }
+    }
+
+    impl Drop for TrayTestGuard {
+        fn drop(&mut self) {
+            crate::store::update_settings(|st| {
+                st.minimize_to_tray = self.prev_minimize_to_tray;
+            });
+            crate::tray::remove();
+        }
+    }
+
+    #[test]
+    fn close_request_closes_when_no_tray_host_and_host_lost_clears_hidden() {
+        use super::{AppState, CloseResponse, on_close_request, poll, view};
+        use crate::events::{AppEvent, emit};
+        use crate::tray::TrayCommand;
+        use rune::{Env, Runtime};
+
+        let _lock = crate::store::HISTORY_TEST_LOCK.lock();
+        let _guard = TrayTestGuard::new(true);
+        let mut rt = Runtime::new(AppState::new(), view, (1440.0, 900.0), Env::new(true, 1.0));
+
+        rt.update(|s, tx| {
+            let resp = on_close_request(s, tx);
+            if !crate::tray::is_host_shown() {
+                assert!(matches!(resp, CloseResponse::Close));
+                assert!(!s.hidden_to_tray);
+                assert!(s.flushed_on_exit);
+            }
+            s.hidden_to_tray = true;
+            emit(AppEvent::Tray(TrayCommand::HostLost));
+            let _ = poll(s, 0.0, tx);
+            assert!(!s.hidden_to_tray);
+        });
     }
 }
