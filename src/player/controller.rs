@@ -685,19 +685,56 @@ impl Player {
         true
     }
 
+    fn rejoin_live(&mut self) -> bool {
+        if !self.is_live() || self.live_rejoins >= 3 {
+            return false;
+        }
+        let Some(v) = self.video.clone() else {
+            return false;
+        };
+        self.live_rejoins += 1;
+        streams::invalidate(&v.id);
+        if let Some(m) = &self.mpv {
+            let _ = m.command(&["stop"]);
+        }
+        self.load_serial += 1;
+        let serial = self.load_serial;
+        let pid = self.id;
+        let vid = v.id;
+        self.streams = None;
+        self.loading = true;
+        self.buffering = true;
+        self.playback_ready = false;
+        self.error = None;
+        self.eof = false;
+        self.ended_event = false;
+        self.pending_seek = None;
+        std::thread::spawn(move || {
+            let res = streams::get_streams(&vid)
+                .map(Arc::new)
+                .map_err(|e| e.to_string());
+            dispatch(move |state, _| {
+                if let Some(p) = state.player_by_id_mut(pid) {
+                    p.on_streams_resolved(serial, res);
+                }
+            });
+        });
+        true
+    }
+
     fn on_ended(&mut self) -> bool {
         if self.loading || self.error.is_some() {
             return false;
         }
         if self.is_live() {
-            if self.live_rejoins < 3 {
-                self.live_rejoins += 1;
-                if let Some(v) = self.video.clone() {
-                    self.play(v, None);
-                }
+            if self.rejoin_live() {
                 return true;
             }
-            return false;
+            self.eof = true;
+            self.paused = true;
+            self.loading = false;
+            self.buffering = false;
+            return true;
         }
         if self.duration > 15.0 && self.time < self.duration - 5.0 && self.recover_stale_streams() {
             return true;
@@ -735,11 +772,7 @@ impl Player {
                     if self.video.is_none() || self.streams.is_none() {
                         return false;
                     }
-                    if self.is_live() && self.live_rejoins < 3 {
-                        self.live_rejoins += 1;
-                        if let Some(v) = self.video.clone() {
-                            self.play(v, None);
-                        }
+                    if self.rejoin_live() {
                         return true;
                     }
                     if !self.is_live() && self.recover_stale_streams() {
@@ -1787,5 +1820,39 @@ mod tests {
         assert!(!p.loading);
         assert!(!p.buffering);
         assert_eq!(p.error.as_deref(), Some("http 403 again"));
+    }
+
+    #[test]
+    fn live_rejoin_stops_after_three_attempts() {
+        let mut p = Player::new();
+        p.video = Some(VideoItem {
+            id: "test-live-rejoin".into(),
+            is_live: true,
+            ..Default::default()
+        });
+
+        for expected in 1..=3 {
+            p.streams = Some(test_stream_info("test-live-rejoin", true));
+            p.loading = false;
+            assert!(p.on_mpv_event(MpvEvent::EndFile {
+                eof: false,
+                error: Some("stream dropped".into()),
+            }));
+            assert_eq!(p.live_rejoins, expected);
+            assert!(p.loading);
+            assert!(p.error.is_none());
+            assert!(p.streams.is_none());
+        }
+
+        p.streams = Some(test_stream_info("test-live-rejoin", true));
+        p.loading = false;
+        assert!(p.on_mpv_event(MpvEvent::EndFile {
+            eof: false,
+            error: Some("stream failed permanently".into()),
+        }));
+        assert_eq!(p.live_rejoins, 3);
+        assert!(!p.loading);
+        assert!(!p.buffering);
+        assert_eq!(p.error.as_deref(), Some("stream failed permanently"));
     }
 }
