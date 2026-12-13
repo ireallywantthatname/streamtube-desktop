@@ -2211,29 +2211,27 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
             dialog_shell("del-pl-dialog", t("Delete playlist"), body, p)
         }
         Modal::DownloadPrompt(prompt) => {
-            let (title, msg, primary_label, v1, f1, v2, is_ytdlp) = match prompt {
-                downloads::DownloadPrompt::NeedYtdlp { video, format } => (
+            let (title, msg, primary_label, items_primary, items_360, is_ytdlp) = match prompt {
+                downloads::DownloadPrompt::NeedYtdlp { items } => (
                     t("Download yt-dlp?"),
                     crate::i18n::tf!(
                         "High-quality downloads need yt-dlp ({0} from GitHub). You can download yt-dlp once or download 360p directly.",
                         downloads::YTDLP_SIZE
                     ),
                     crate::i18n::tf!("Download yt-dlp ({0})", downloads::YTDLP_SIZE),
-                    video.clone(),
-                    format.clone(),
-                    video.clone(),
+                    items.clone(),
+                    items.iter().map(|(v, _)| v.clone()).collect::<Vec<_>>(),
                     true,
                 ),
-                downloads::DownloadPrompt::NeedFfmpeg { video, format } => (
+                downloads::DownloadPrompt::NeedFfmpeg { items } => (
                     t("Download FFmpeg?"),
                     crate::i18n::tf!(
                         "Merging video and audio needs FFmpeg ({0} from GitHub). You can download FFmpeg once or download 360p directly.",
                         downloads::FFMPEG_SIZE
                     ),
                     crate::i18n::tf!("Download FFmpeg ({0})", downloads::FFMPEG_SIZE),
-                    video.clone(),
-                    format.clone(),
-                    video.clone(),
+                    items.clone(),
+                    items.iter().map(|(v, _)| v.clone()).collect::<Vec<_>>(),
                     false,
                 ),
             };
@@ -2252,9 +2250,9 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                             move |s, _| {
                                 s.close_modal();
                                 if is_ytdlp {
-                                    downloads::queue_for_ytdlp(v1.clone(), f1.clone());
+                                    downloads::queue_many_for_ytdlp(items_primary.clone());
                                 } else {
-                                    downloads::queue_for_ffmpeg(v1.clone(), f1.clone());
+                                    downloads::queue_many_for_ffmpeg(items_primary.clone());
                                 }
                             },
                         ))
@@ -2266,7 +2264,7 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                             p,
                             move |s, _| {
                                 s.close_modal();
-                                downloads::start(v2.clone(), Some("single".into()));
+                                downloads::start_many_with_format(items_360.clone(), "single");
                             },
                         )),
                 );
@@ -2914,5 +2912,41 @@ mod shortcut_tests {
                 Some("pip-vid")
             );
         });
+    }
+
+    #[test]
+    fn download_prompt_modal_renders_for_batched_videos() {
+        use super::{AppState, Modal, view};
+        use crate::api::types::VideoItem;
+        use crate::downloads::DownloadPrompt;
+        use rune::{Env, Runtime};
+
+        let mut rt = Runtime::new(AppState::new(), view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.update(|s, _| {
+            s.modal = Some(Modal::DownloadPrompt(DownloadPrompt::NeedYtdlp {
+                items: vec![
+                    (
+                        VideoItem {
+                            id: "dl1".into(),
+                            title: "One".into(),
+                            ..Default::default()
+                        },
+                        "1080".into(),
+                    ),
+                    (
+                        VideoItem {
+                            id: "dl2".into(),
+                            title: "Two".into(),
+                            ..Default::default()
+                        },
+                        "720".into(),
+                    ),
+                ],
+            }));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("dl-tool-dialog").is_some());
+        assert!(rt.find("dl-tool-yes").is_some());
+        assert!(rt.find("dl-tool-360").is_some());
     }
 }

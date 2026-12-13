@@ -38,7 +38,7 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
             p,
             move |_, _| {
                 if !dir_open.is_empty() {
-                    downloads::open_file(&dir_open);
+                    downloads::reveal_in_folder(&dir_open);
                 }
             },
         ))

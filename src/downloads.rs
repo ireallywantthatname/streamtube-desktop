@@ -67,13 +67,8 @@ pub fn start_many(videos: Vec<VideoItem>) {
     if videos.is_empty() {
         return;
     }
-    let n = videos.len();
-    for v in videos {
-        start(v, None);
-    }
-    if n > 1 {
-        crate::events::toast(tf!("Downloading {0} videos", n));
-    }
+    let items = videos.into_iter().map(|v| (v, None, None)).collect();
+    start_items(items);
 }
 
 pub fn start(video: VideoItem, format: Option<String>) {
@@ -82,22 +77,72 @@ pub fn start(video: VideoItem, format: Option<String>) {
 
 #[derive(Clone, Debug)]
 pub enum DownloadPrompt {
-    NeedYtdlp { video: VideoItem, format: String },
-    NeedFfmpeg { video: VideoItem, format: String },
+    NeedYtdlp { items: Vec<(VideoItem, String)> },
+    NeedFfmpeg { items: Vec<(VideoItem, String)> },
+}
+
+pub fn merge_download_prompt(
+    existing: &mut Option<crate::ui::state::Modal>,
+    incoming: DownloadPrompt,
+) {
+    use crate::ui::state::Modal;
+    match (existing.as_mut(), incoming) {
+        (
+            Some(Modal::DownloadPrompt(DownloadPrompt::NeedYtdlp { items })),
+            DownloadPrompt::NeedYtdlp { items: more },
+        ) => {
+            items.extend(more);
+        }
+        (
+            Some(Modal::DownloadPrompt(DownloadPrompt::NeedFfmpeg { items })),
+            DownloadPrompt::NeedFfmpeg { items: more },
+        ) => {
+            items.extend(more);
+        }
+        (_, prompt) => {
+            *existing = Some(Modal::DownloadPrompt(prompt));
+        }
+    }
+}
+
+static FOLDER_PICKER_PENDING: Mutex<Option<Vec<(VideoItem, Option<String>, Option<CaptionTrack>)>>> =
+    Mutex::new(None);
+
+pub fn start_many_with_format(videos: Vec<VideoItem>, format: &str) {
+    if videos.is_empty() {
+        return;
+    }
+    let items = videos
+        .into_iter()
+        .map(|v| (v, Some(format.to_string()), None))
+        .collect();
+    start_items(items);
 }
 
 pub fn start_with_track(video: VideoItem, format: Option<String>, track: Option<CaptionTrack>) {
+    start_items(vec![(video, format, track)]);
+}
+
+fn start_items(items: Vec<(VideoItem, Option<String>, Option<CaptionTrack>)>) {
+    if items.is_empty() {
+        return;
+    }
     let s = store::settings_snapshot();
     if !s.download_dir_chosen {
-        let video_c = video.clone();
-        let format_c = format.clone();
-        let track_c = track.clone();
+        let mut pending = FOLDER_PICKER_PENDING.lock();
+        if let Some(ref mut queued) = *pending {
+            queued.extend(items);
+            return;
+        }
+        *pending = Some(items);
+        drop(pending);
         crate::events::dispatch(move |_state, tx| {
             let opts = rune::FileDialogOptions {
                 title: translate("Choose download folder").into(),
                 ..Default::default()
             };
             tx.open_folder(opts, move |state: &mut crate::ui::state::AppState, res, _| {
+                let queued = FOLDER_PICKER_PENDING.lock().take().unwrap_or_default();
                 if let Ok(Some(dir)) = res {
                     let d = dir.to_string_lossy().into_owned();
                     store::update_settings(|st| {
@@ -105,64 +150,97 @@ pub fn start_with_track(video: VideoItem, format: Option<String>, track: Option<
                         st.download_dir_chosen = true;
                     });
                     state.download_dir_edit = rune::TextEdit::new(&d);
-                    start_with_track(video_c.clone(), format_c.clone(), track_c.clone());
+                    if !queued.is_empty() {
+                        start_items(queued);
+                    }
                 }
             });
         });
         return;
     }
-    let fmt = format.unwrap_or_else(|| store::settings_snapshot().download_format.clone());
-    let transcript = TRANSCRIPTS.iter().any(|(format, _)| *format == fmt);
-    if !transcript && fmt != "audio" && fmt != "single" {
+
+    let mut direct = Vec::new();
+    let mut need_tools = Vec::new();
+    for (video, format, track) in items {
+        let fmt = format.unwrap_or_else(|| s.download_format.clone());
+        let transcript = TRANSCRIPTS.iter().any(|(format, _)| *format == fmt);
+        if transcript || fmt == "audio" || fmt == "single" {
+            direct.push((video, fmt, track));
+        } else {
+            need_tools.push((video, fmt));
+        }
+    }
+
+    let mut enqueued = 0usize;
+    let total_direct_single = direct.len() == 1 && need_tools.is_empty();
+    for (video, fmt, track) in direct {
+        enqueue_job(video, fmt, track, total_direct_single);
+        enqueued += 1;
+    }
+
+    if !need_tools.is_empty() {
         let mut pending = TOOLS_PENDING.lock();
         if streams::ytdlp_path().is_none() {
             if YTDLP_FETCHING.load(Ordering::SeqCst) {
-                pending.ytdlp.push((video, fmt));
-                return;
+                pending.ytdlp.extend(need_tools);
+            } else {
+                drop(pending);
+                let prompt = DownloadPrompt::NeedYtdlp { items: need_tools };
+                crate::events::dispatch(move |state, _| {
+                    merge_download_prompt(&mut state.modal, prompt);
+                });
             }
-            drop(pending);
-            let prompt = DownloadPrompt::NeedYtdlp { video, format: fmt };
-            crate::events::dispatch(move |state, _| {
-                state.modal = Some(crate::ui::state::Modal::DownloadPrompt(prompt));
-            });
-            return;
-        }
-        if ffmpeg_path().is_none() {
+        } else if ffmpeg_path().is_none() {
             if FFMPEG_FETCHING.load(Ordering::SeqCst) {
-                pending.ffmpeg.push((video, fmt));
-                return;
+                pending.ffmpeg.extend(need_tools);
+            } else {
+                drop(pending);
+                let prompt = DownloadPrompt::NeedFfmpeg { items: need_tools };
+                crate::events::dispatch(move |state, _| {
+                    merge_download_prompt(&mut state.modal, prompt);
+                });
             }
+        } else {
             drop(pending);
-            let prompt = DownloadPrompt::NeedFfmpeg { video, format: fmt };
-            crate::events::dispatch(move |state, _| {
-                state.modal = Some(crate::ui::state::Modal::DownloadPrompt(prompt));
-            });
-            return;
+            let single = enqueued == 0 && need_tools.len() == 1;
+            for (video, fmt) in need_tools {
+                enqueue_job(video, fmt, None, single);
+                enqueued += 1;
+            }
         }
     }
-    enqueue_job(video, fmt, track);
+
+    if enqueued > 1 {
+        crate::events::toast(tf!("Downloading {0} videos", enqueued));
+    }
 }
 
-pub fn queue_for_ytdlp(video: VideoItem, format: String) {
+pub fn queue_many_for_ytdlp(items: Vec<(VideoItem, String)>) {
+    if items.is_empty() {
+        return;
+    }
     let mut pending = TOOLS_PENDING.lock();
     if streams::ytdlp_path().is_some() {
         drop(pending);
-        start(video, Some(format));
+        start_items(items.into_iter().map(|(v, f)| (v, Some(f), None)).collect());
         return;
     }
-    pending.ytdlp.push((video, format));
+    pending.ytdlp.extend(items);
     drop(pending);
     fetch_ytdlp();
 }
 
-pub fn queue_for_ffmpeg(video: VideoItem, format: String) {
+pub fn queue_many_for_ffmpeg(items: Vec<(VideoItem, String)>) {
+    if items.is_empty() {
+        return;
+    }
     let mut pending = TOOLS_PENDING.lock();
     if ffmpeg_path().is_some() {
         drop(pending);
-        start(video, Some(format));
+        start_items(items.into_iter().map(|(v, f)| (v, Some(f), None)).collect());
         return;
     }
-    pending.ffmpeg.push((video, format));
+    pending.ffmpeg.extend(items);
     drop(pending);
     fetch_ffmpeg();
 }
@@ -192,7 +270,7 @@ pub(crate) fn claim_slot(jobs: &Mutex<Vec<Job>>, jid: u64, cancel: &AtomicBool) 
     ClaimSlot::Claimed
 }
 
-fn enqueue_job(video: VideoItem, fmt: String, track: Option<CaptionTrack>) {
+fn enqueue_job(video: VideoItem, fmt: String, track: Option<CaptionTrack>, announce: bool) {
     let id = state().next.fetch_add(1, Ordering::SeqCst) + 1;
     let job = Job {
         id,
@@ -205,7 +283,9 @@ fn enqueue_job(video: VideoItem, fmt: String, track: Option<CaptionTrack>) {
     };
     let jobs = state().jobs.clone();
     jobs.lock().push(job.clone());
-    crate::events::toast(tf!("Downloading “{0}”", video.title));
+    if announce {
+        crate::events::toast(tf!("Downloading “{0}”", video.title));
+    }
     crate::events::refresh();
     let jid = job.id;
     let cancel = job.cancel.clone();
@@ -840,10 +920,15 @@ pub fn open_file(path: &str) {
 pub fn reveal_in_folder(path: &str) {
     let target = std::path::Path::new(path);
     let dir = if target.is_dir() {
-        target.to_path_buf()
-    } else if let Some(p) = target.parent() {
-        p.to_path_buf()
+        Some(target.to_path_buf())
     } else {
+        target
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(std::path::Path::to_path_buf)
+    };
+    let Some(dir) = dir else {
+        crate::events::toast(translate("Folder not found"));
         return;
     };
     std::thread::spawn(move || {
@@ -1146,9 +1231,12 @@ pub fn fetch_ffmpeg() {
         match res {
             Ok(()) => {
                 crate::events::toast(translate("FFmpeg is ready"));
-                for (v, f) in pending {
-                    start(v, Some(f));
-                }
+                start_items(
+                    pending
+                        .into_iter()
+                        .map(|(v, f)| (v, Some(f), None))
+                        .collect(),
+                );
             }
             Err(e) => crate::events::toast(tf!("FFmpeg download failed: {0}", e)),
         }
@@ -1189,9 +1277,12 @@ pub fn fetch_ytdlp() {
         match res {
             Ok(()) => {
                 crate::events::toast(translate("yt-dlp is ready"));
-                for (v, f) in pending {
-                    start(v, Some(f));
-                }
+                start_items(
+                    pending
+                        .into_iter()
+                        .map(|(v, f)| (v, Some(f), None))
+                        .collect(),
+                );
             }
             Err(e) => crate::events::toast(tf!("yt-dlp download failed: {0}", e)),
         }
@@ -1306,6 +1397,44 @@ mod name_tests {
             super::custom_name(&v, "{channel} - {title} ({id})").as_deref(),
             Some("Chan - A_B_ test_ (e_04ZrNroTo)")
         );
-        assert_eq!(super::custom_name(&v, "{title}...").as_deref(), Some("A_B_ test_"));
+        assert_eq!(
+            super::custom_name(&v, "{title}...").as_deref(),
+            Some("A_B_ test_")
+        );
+    }
+
+    #[test]
+    fn merge_download_prompt_batches_same_tool_prompts() {
+        use super::{DownloadPrompt, merge_download_prompt};
+
+        let mut modal = None;
+        let v1 = VideoItem {
+            id: "v1".into(),
+            ..Default::default()
+        };
+        let v2 = VideoItem {
+            id: "v2".into(),
+            ..Default::default()
+        };
+        merge_download_prompt(
+            &mut modal,
+            DownloadPrompt::NeedYtdlp {
+                items: vec![(v1, "1080".into())],
+            },
+        );
+        merge_download_prompt(
+            &mut modal,
+            DownloadPrompt::NeedYtdlp {
+                items: vec![(v2, "720".into())],
+            },
+        );
+        match modal {
+            Some(crate::ui::state::Modal::DownloadPrompt(DownloadPrompt::NeedYtdlp { items })) => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].0.id, "v1");
+                assert_eq!(items[1].0.id, "v2");
+            }
+            _ => panic!("expected merged NeedYtdlp prompt"),
+        }
     }
 }
