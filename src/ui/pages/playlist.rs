@@ -71,9 +71,6 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         }
     }
 
-    let videos_all = pl.videos.clone();
-    let videos_shuf = pl.videos.clone();
-    let videos_dl = pl.videos.clone();
     let local_id = pl.local_id;
     let is_protected = local_id.is_some_and(|lid| {
         s.cached_playlists
@@ -92,8 +89,9 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                 t("Play all"),
                 p,
                 move |s: &mut AppState, tx: &mut Tx| {
-                    if let Some(first) = videos_all.first().cloned() {
-                        s.player_mut().set_queue(videos_all.clone(), 0);
+                    let videos = s.tab().playlist.videos.clone();
+                    if let Some(first) = videos.first().cloned() {
+                        s.player_mut().set_queue(videos, 0);
                         s.open_video(first, pl_id_play.clone(), None, tx);
                     }
                 },
@@ -105,8 +103,8 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                 false,
                 p,
                 move |s: &mut AppState, tx: &mut Tx| {
-                    if !videos_shuf.is_empty() {
-                        let mut list = videos_shuf.clone();
+                    let mut list = s.tab().playlist.videos.clone();
+                    if !list.is_empty() {
                         fisher_yates_shuffle(&mut list);
                         let first = list[0].clone();
                         s.player_mut().set_queue(list, 0);
@@ -120,15 +118,17 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                 Some("download"),
                 false,
                 p,
-                move |_, _| {
-                    downloads::start_many(videos_dl.clone());
+                move |s: &mut AppState, _| {
+                    let videos = s.tab().playlist.videos.clone();
+                    if !videos.is_empty() {
+                        downloads::start_many(videos);
+                    }
                 },
             ));
     }
 
     if let Some(rpl_id) = &remote_pl_id {
         if rpl_id == "WL" && auth::signed_in() && !pl.videos.is_empty() {
-            let wl_vids = pl.videos.clone();
             actions = actions.child(pill_btn(
                 "pl-rm-watched",
                 t("Remove watched"),
@@ -137,7 +137,10 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                 p,
                 move |s: &mut AppState, _| {
                     let watched = store::watched_ids();
-                    let ids: Vec<String> = wl_vids
+                    let ids: Vec<String> = s
+                        .tab()
+                        .playlist
+                        .videos
                         .iter()
                         .filter(|v| watched.contains(&v.id))
                         .map(|v| v.id.clone())
@@ -300,11 +303,6 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         let mut list = col().w_full().gap(6.0);
         let total = pl.videos.len();
         for (i, v) in pl.videos.iter().enumerate() {
-            let vid = v.id.clone();
-            let vid_up = v.id.clone();
-            let vid_dn = v.id.clone();
-            let v_click = v.clone();
-            let queue_all = pl.videos.clone();
             let rpl_click = remote_pl_id.clone();
             let active = s
                 .player()
@@ -325,14 +323,18 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                         active,
                         p,
                         move |s: &mut AppState, tx: &mut Tx| {
-                            s.player_mut().set_queue(queue_all.clone(), i);
-                            s.open_video(v_click.clone(), rpl_click.clone(), None, tx);
+                            let videos = s.tab().playlist.videos.clone();
+                            if let Some(clicked) = videos.get(i).cloned() {
+                                s.player_mut().set_queue(videos, i);
+                                s.open_video(clicked, rpl_click.clone(), None, tx);
+                            }
                         },
                     )
                     .grow(1.0),
                 );
             if let Some(lid) = local_id {
                 if i > 0 {
+                    let vid_up = v.id.clone();
                     item_row = item_row.child(icon_btn(
                         format!("pl-up-{i}-{}", v.id),
                         "arrow-up",
@@ -345,6 +347,7 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                     ));
                 }
                 if i + 1 < total {
+                    let vid_dn = v.id.clone();
                     item_row = item_row.child(icon_btn(
                         format!("pl-dn-{i}-{}", v.id),
                         "arrow-down",
@@ -356,6 +359,7 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                         },
                     ));
                 }
+                let vid = v.id.clone();
                 item_row = item_row.child(icon_btn(
                     format!("pl-rm-{i}-{}", v.id),
                     "x",

@@ -2742,4 +2742,46 @@ mod shortcut_tests {
             Some(Modal::Share { id, time, .. }) if id == "vidA" && *time == 0.0
         ));
     }
+
+    #[test]
+    fn large_playlist_renders_and_starts_queue_on_click() {
+        use super::{AppState, Route, view};
+        use crate::api::types::VideoItem;
+        use crate::ui::state::PlaylistData;
+        use rune::{Env, Runtime};
+
+        let mut rt = Runtime::new(AppState::new(), view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.update(|s, tx| {
+            let videos: Vec<VideoItem> = (0..500)
+                .map(|i| VideoItem {
+                    id: format!("v{i}"),
+                    title: format!("Video {i}"),
+                    channel_name: "Channel".into(),
+                    duration_secs: Some(60),
+                    ..Default::default()
+                })
+                .collect();
+            s.tab_mut().playlist = PlaylistData {
+                key: "yt:PL500".into(),
+                title: "Big Playlist".into(),
+                videos,
+                ..Default::default()
+            };
+            s.navigate(Route::Playlist("PL500".into()), tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("pl-play-all").is_some());
+        assert!(rt.find("pl-row-0-v0").is_some());
+        assert!(rt.find("pl-row-499-v499").is_some());
+
+        rt.click("pl-v-0-v0");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.player().queue.len(), 500);
+        assert_eq!(rt.state.player().queue_pos, Some(0));
+        assert!(matches!(
+            rt.state.tab().route(),
+            Route::Watch { ref id, playlist: Some(ref pl), .. } if id == "v0" && pl == "PL500"
+        ));
+    }
 }
