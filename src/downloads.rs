@@ -1231,6 +1231,41 @@ mod format_tests {
     }
 
     #[test]
+    fn claim_slot_caps_concurrency_at_three_and_honors_cancel() {
+        use super::{ClaimSlot, Job, JobStatus, claim_slot};
+        use crate::api::types::VideoItem;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let jobs = Mutex::new(
+            (1..=5)
+                .map(|id| Job {
+                    id,
+                    video: VideoItem::default(),
+                    format: "mp4".into(),
+                    status: JobStatus::Queued,
+                    progress: 0.0,
+                    detail: String::new(),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                })
+                .collect::<Vec<_>>(),
+        );
+        let cancel_off = AtomicBool::new(false);
+        let cancel_on = AtomicBool::new(true);
+
+        assert_eq!(claim_slot(&jobs, 1, &cancel_off), ClaimSlot::Claimed);
+        assert_eq!(claim_slot(&jobs, 2, &cancel_off), ClaimSlot::Claimed);
+        assert_eq!(claim_slot(&jobs, 3, &cancel_off), ClaimSlot::Claimed);
+        assert_eq!(claim_slot(&jobs, 4, &cancel_off), ClaimSlot::Busy);
+        assert_eq!(claim_slot(&jobs, 5, &cancel_on), ClaimSlot::Cancelled);
+        assert_eq!(jobs.lock()[4].status, JobStatus::Cancelled);
+
+        jobs.lock()[0].status = JobStatus::Done("/tmp/done.mp4".into());
+        assert_eq!(claim_slot(&jobs, 4, &cancel_off), ClaimSlot::Claimed);
+    }
+
+    #[test]
     fn every_quality_choice_is_capped_at_the_height_in_its_name() {
         for (id, height) in [
             ("1080", 1080),

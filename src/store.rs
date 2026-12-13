@@ -1748,3 +1748,32 @@ mod progress_queue_tests {
         assert_eq!(read(), Some(77.0));
     }
 }
+
+#[cfg(test)]
+mod playlist_delete_tests {
+    use super::*;
+
+    #[test]
+    fn protected_playlist_delete_preserves_items() {
+        let pls = playlists();
+        let protected = pls.iter().find(|p| p.protected).expect("protected playlist exists");
+        let vid = crate::api::types::VideoItem {
+            id: "prot-test-vid".into(),
+            title: "Protected Video".into(),
+            ..Default::default()
+        };
+        playlist_add(protected.id, &vid);
+        assert!(playlist_contains(protected.id, &vid.id));
+        playlist_delete(protected.id);
+        assert!(playlists().iter().any(|p| p.id == protected.id));
+        assert!(playlist_contains(protected.id, &vid.id));
+        playlist_remove(protected.id, &vid.id);
+
+        let custom_id = playlist_create("temp-delete-test");
+        playlist_add(custom_id, &vid);
+        assert!(playlist_contains(custom_id, &vid.id));
+        playlist_delete(custom_id);
+        assert!(!playlists().iter().any(|p| p.id == custom_id));
+        assert!(!playlist_contains(custom_id, &vid.id));
+    }
+}

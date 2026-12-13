@@ -2398,4 +2398,108 @@ mod shortcut_tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.tabs.len(), 1);
     }
+
+    #[test]
+    fn command_shortcuts_and_escape_work_headlessly() {
+        use super::{AppState, Modal, on_key, view};
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+        let mut rt = Runtime::new(AppState::new(), view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let cmd = |c: char| KeyEvent {
+            key: Key::Command(c),
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                ..Default::default()
+            },
+        };
+        rt.update(|s, tx| {
+            assert!(on_key(s, &cmd('t'), tx));
+            assert!(on_key(s, &cmd('t'), tx));
+            assert_eq!(s.tabs.len(), 3);
+            assert_eq!(s.active_tab, 2);
+            assert!(on_key(s, &cmd('1'), tx));
+            assert_eq!(s.active_tab, 0);
+            assert!(on_key(s, &cmd('9'), tx));
+            assert_eq!(s.active_tab, 2);
+            s.close_tab(0);
+            assert_eq!(s.tabs.len(), 2);
+            assert_eq!(s.active_tab, 1);
+            s.modal = Some(Modal::CreatePlaylist);
+            assert!(on_key(
+                s,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default()
+                },
+                tx
+            ));
+            assert!(s.modal.is_none());
+        });
+    }
+
+    #[test]
+    fn go_back_clears_overlays_and_fullscreen_renders_modal() {
+        use super::{AppState, ContextMenu, Modal, view};
+        use rune::{Env, Runtime};
+
+        let mut rt = Runtime::new(AppState::new(), view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        rt.update(|s, tx| {
+            s.navigate(Route::Settings, tx);
+            s.music_now_playing = true;
+            s.drawer_open = true;
+            s.context_menu = Some(ContextMenu {
+                x: 20.0,
+                y: 20.0,
+                video: None,
+                for_player: true,
+            });
+            s.go_back(tx);
+            assert!(!s.music_now_playing);
+            assert!(!s.drawer_open);
+            assert!(s.context_menu.is_none());
+
+            s.fullscreen = true;
+            s.modal = Some(Modal::Share {
+                id: "dQw4w9WgXcQ".into(),
+                title: "Test".into(),
+                time: 12.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("share-dialog").is_some());
+    }
+
+    #[test]
+    fn filter_items_drops_blocked_channels_but_keeps_visited_channel() {
+        use crate::api::types::{ChannelItem, Item, VideoItem};
+        use crate::store;
+        use crate::ui::state::{filter_items, filter_items_for_channel};
+
+        let cid = "UCblockedregressiontest123";
+        store::update_settings(|st| {
+            st.blocked_channels.push((cid.into(), "Blocked Test".into()));
+        });
+        let items = vec![
+            Item::Channel(ChannelItem {
+                id: cid.into(),
+                name: "Blocked Test".into(),
+                ..Default::default()
+            }),
+            Item::Video(VideoItem {
+                id: "v1".into(),
+                channel_id: Some(cid.into()),
+                ..Default::default()
+            }),
+        ];
+        assert!(filter_items(items.clone()).is_empty());
+        assert_eq!(filter_items_for_channel(items, cid).len(), 2);
+        store::update_settings(|st| {
+            st.blocked_channels.retain(|(id, _)| id != cid);
+        });
+    }
 }

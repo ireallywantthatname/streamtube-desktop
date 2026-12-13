@@ -1679,3 +1679,44 @@ impl Player {
         rows
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eof_reached_is_ignored_while_loading_and_fires_once_ready() {
+        let mut p = Player::new();
+        p.video = Some(VideoItem {
+            id: "test-eof".into(),
+            ..Default::default()
+        });
+        p.loading = true;
+        assert!(!p.on_mpv_event(MpvEvent::Prop("eof-reached", PropValue::Flag(true))));
+        assert!(!p.eof);
+        assert!(!p.ended_event);
+
+        p.loading = false;
+        assert!(p.on_mpv_event(MpvEvent::Prop("eof-reached", PropValue::Flag(true))));
+        assert!(p.eof);
+        assert!(p.ended_event);
+    }
+
+    #[test]
+    fn stop_clears_sb_mute_and_playback_state() {
+        let mut p = Player::new();
+        p.video = Some(VideoItem {
+            id: "test-stop".into(),
+            ..Default::default()
+        });
+        p.muted_by_sb = true;
+        p.paused = false;
+        p.eof = true;
+        p.stop();
+        assert!(p.video.is_none());
+        assert!(p.paused);
+        assert!(!p.eof);
+        assert!(!p.ended_event);
+        assert!(p.last_sb_skip.is_none());
+    }
+}

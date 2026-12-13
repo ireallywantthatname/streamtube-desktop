@@ -308,3 +308,17 @@ fn filter_bar(tab_id: u64, filter: &SearchFilter, p: Pal) -> El {
         .child(dur_row)
         .child(feat_row)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SORT_OPTIONS;
+
+    #[test]
+    fn sort_options_match_innertube_search_filter_enum() {
+        let find = |name: &str| SORT_OPTIONS.iter().find(|(_, l)| *l == name).map(|(i, _)| *i);
+        assert_eq!(find("Relevance"), Some(0));
+        assert_eq!(find("Rating"), Some(1));
+        assert_eq!(find("Upload date"), Some(2));
+        assert_eq!(find("View count"), Some(3));
+    }
+}

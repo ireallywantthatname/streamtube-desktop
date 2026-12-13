@@ -2022,3 +2022,16 @@ fn choice_row(
     }
     setting_block(label, r, p)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CODEC_OPTIONS, STREAM_BACKEND_OPTIONS};
+
+    #[test]
+    fn codec_and_backend_options_match_stream_resolver() {
+        assert!(CODEC_OPTIONS.iter().any(|(id, _)| *id == "h264"));
+        assert!(!CODEC_OPTIONS.iter().any(|(id, _)| *id == "avc"));
+        let backends: Vec<&str> = STREAM_BACKEND_OPTIONS.iter().map(|(id, _)| *id).collect();
+        assert_eq!(backends, vec!["auto", "tv", "visionos", "android_vr", "ytdlp"]);
+    }
+}
