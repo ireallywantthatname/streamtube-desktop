@@ -146,7 +146,7 @@ const RP_OPENGL_FBO: c_int = 3;
 const RP_FLIP_Y: c_int = 4;
 const RP_NEXT_FRAME_INFO: c_int = 11;
 const RP_BLOCK_FOR_TARGET_TIME: c_int = 12;
-const RP_DRM_DISPLAY_V2: c_int = 15;
+const RP_DRM_DISPLAY_V2: c_int = 16;
 const RP_SW_SIZE: c_int = 17;
 const RP_SW_FORMAT: c_int = 18;
 const RP_SW_STRIDE: c_int = 19;
@@ -1165,5 +1165,25 @@ mod linux_loader_tests {
                 .map(PathBuf::from)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn render_param_abi_constants_match_libmpv() {
+        use super::{
+            RP_API_TYPE, RP_BLOCK_FOR_TARGET_TIME, RP_DRM_DISPLAY_V2, RP_FLIP_Y,
+            RP_NEXT_FRAME_INFO, RP_OPENGL_FBO, RP_OPENGL_INIT_PARAMS, RP_SW_FORMAT,
+            RP_SW_POINTER, RP_SW_SIZE, RP_SW_STRIDE,
+        };
+        assert_eq!(RP_API_TYPE, 1);
+        assert_eq!(RP_OPENGL_INIT_PARAMS, 2);
+        assert_eq!(RP_OPENGL_FBO, 3);
+        assert_eq!(RP_FLIP_Y, 4);
+        assert_eq!(RP_NEXT_FRAME_INFO, 11);
+        assert_eq!(RP_BLOCK_FOR_TARGET_TIME, 12);
+        assert_eq!(RP_DRM_DISPLAY_V2, 16);
+        assert_eq!(RP_SW_SIZE, 17);
+        assert_eq!(RP_SW_FORMAT, 18);
+        assert_eq!(RP_SW_STRIDE, 19);
+        assert_eq!(RP_SW_POINTER, 20);
     }
 }
