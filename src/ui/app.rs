@@ -2564,4 +2564,182 @@ mod shortcut_tests {
         store::playlist_delete(pl_id);
         assert!(s.refresh_store_caches());
     }
+
+    struct WatchTestSettingsGuard {
+        prev_miniplayer: bool,
+        prev_independent: bool,
+    }
+
+    impl WatchTestSettingsGuard {
+        fn new(miniplayer_on_leave: bool, independent_tab_playback: bool) -> Self {
+            let snap = crate::store::settings_snapshot();
+            let guard = Self {
+                prev_miniplayer: snap.miniplayer_on_leave,
+                prev_independent: snap.independent_tab_playback,
+            };
+            crate::store::update_settings(|st| {
+                st.miniplayer_on_leave = miniplayer_on_leave;
+                st.independent_tab_playback = independent_tab_playback;
+            });
+            guard
+        }
+    }
+
+    impl Drop for WatchTestSettingsGuard {
+        fn drop(&mut self) {
+            crate::store::update_settings(|st| {
+                st.miniplayer_on_leave = self.prev_miniplayer;
+                st.independent_tab_playback = self.prev_independent;
+            });
+        }
+    }
+
+    #[test]
+    fn shorts_revisit_restarts_stopped_player() {
+        use super::{AppState, Route, view};
+        use crate::api::types::VideoItem;
+        use rune::{Env, Runtime};
+
+        let mut rt = Runtime::new(AppState::new(), view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.update(|s, tx| {
+            s.tab_mut().shorts.items = vec![VideoItem {
+                id: "short-revisit-1".into(),
+                title: "Short 1".into(),
+                is_short: true,
+                ..Default::default()
+            }];
+            s.tab_mut().shorts.index = 0;
+            s.navigate(Route::Shorts(None), tx);
+            assert_eq!(
+                s.player().video.as_ref().map(|v| v.id.as_str()),
+                Some("short-revisit-1")
+            );
+            s.navigate(Route::Settings, tx);
+            assert!(s.player().video.is_none());
+            s.go_back(tx);
+            assert_eq!(
+                s.player().video.as_ref().map(|v| v.id.as_str()),
+                Some("short-revisit-1")
+            );
+        });
+    }
+
+    #[test]
+    fn watch_revisit_and_shared_tab_switch_resync_player_and_guard_mismatched_view() {
+        use super::{AppState, Modal, Route, view};
+        use crate::api::types::{Chapter, ChannelItem, VideoItem, WatchInfo};
+        use crate::ui::state::WatchData;
+        use rune::{Env, Runtime};
+
+        let _guard = WatchTestSettingsGuard::new(false, false);
+        let mut rt = Runtime::new(AppState::new(), view, (1440.0, 900.0), Env::new(true, 1.0));
+
+        rt.update(|s, tx| {
+            s.tab_mut().watch = WatchData {
+                video_id: "vidA".into(),
+                info: Some(WatchInfo {
+                    id: "vidA".into(),
+                    title: "Video A".into(),
+                    channel: ChannelItem {
+                        id: "chA".into(),
+                        name: "Channel A".into(),
+                        ..Default::default()
+                    },
+                    chapters: vec![Chapter {
+                        title: "Intro A".into(),
+                        start: 0.0,
+                        thumbnail: None,
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            s.navigate(
+                Route::Watch {
+                    id: "vidA".into(),
+                    playlist: None,
+                    start: None,
+                },
+                tx,
+            );
+            assert_eq!(
+                s.player().video.as_ref().map(|v| v.id.as_str()),
+                Some("vidA")
+            );
+            s.player_mut().paused = false;
+
+            s.navigate(Route::Settings, tx);
+            assert!(s.player().video.is_none());
+
+            s.go_back(tx);
+            assert_eq!(
+                s.player().video.as_ref().map(|v| v.id.as_str()),
+                Some("vidA")
+            );
+            assert_eq!(s.player().chapters.len(), 1);
+
+            s.open_tab(Route::Home, true);
+            s.tab_mut().watch = WatchData {
+                video_id: "vidB".into(),
+                info: Some(WatchInfo {
+                    id: "vidB".into(),
+                    title: "Video B".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            s.navigate(
+                Route::Watch {
+                    id: "vidB".into(),
+                    playlist: None,
+                    start: None,
+                },
+                tx,
+            );
+            assert_eq!(
+                s.shared_player.video.as_ref().map(|v| v.id.as_str()),
+                Some("vidB")
+            );
+
+            s.switch_tab(0);
+            assert_eq!(
+                s.shared_player.video.as_ref().map(|v| v.id.as_str()),
+                Some("vidA")
+            );
+            assert_eq!(s.shared_player.chapters.len(), 1);
+
+            s.shared_player.video = Some(VideoItem {
+                id: "vidB".into(),
+                title: "Video B".into(),
+                ..Default::default()
+            });
+            s.shared_player.time = 99.0;
+            s.shared_player.chapters = vec![Chapter {
+                title: "Chapter B".into(),
+                start: 0.0,
+                thumbnail: None,
+            }];
+        });
+
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("sp-chapters").is_none());
+        assert!(rt.find("w-view-chapters").is_none());
+
+        rt.click("w-save");
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            &rt.state.modal,
+            Some(Modal::SaveToPlaylist(v)) if v.id == "vidA"
+        ));
+
+        rt.update(|s, _| s.close_modal());
+        rt.frame(1.0 / 60.0);
+
+        rt.click("w-share");
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            &rt.state.modal,
+            Some(Modal::Share { id, time, .. }) if id == "vidA" && *time == 0.0
+        ));
+    }
 }

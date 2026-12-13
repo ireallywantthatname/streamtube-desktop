@@ -875,6 +875,16 @@ impl AppState {
                         }
                     }
                     self.load_shorts(tab_id, seed);
+                } else if let Some(cur) = self.tab().shorts.items.get(self.tab().shorts.index).cloned() {
+                    let player_matches = self
+                        .player()
+                        .video
+                        .as_ref()
+                        .is_some_and(|v| v.id == cur.id);
+                    if !player_matches {
+                        self.player_mut().play(cur, None);
+                        self.enrich_short(tab_id);
+                    }
                 }
             }
             Route::Subscriptions | Route::Channels => {
@@ -910,8 +920,15 @@ impl AppState {
                 }
             }
             Route::Watch { id, playlist, start } => {
+                let player_matches = self
+                    .player()
+                    .video
+                    .as_ref()
+                    .is_some_and(|v| v.id == id);
                 if self.tab().watch.video_id != id {
                     self.load_watch(tab_id, id, playlist, start);
+                } else if !player_matches {
+                    self.sync_watch_player(tab_id, id, playlist, start);
                 }
             }
             Route::History | Route::Settings | Route::Downloads => {}
@@ -1339,6 +1356,58 @@ impl AppState {
         });
     }
 
+    fn sync_watch_player(
+        &mut self,
+        tab_id: u64,
+        video_id: String,
+        playlist: Option<String>,
+        start: Option<f64>,
+    ) {
+        let shared_pid = self.shared_player.id;
+        let (pid, info, loading) = {
+            let Some(tab) = self.tab_by_id_mut(tab_id) else {
+                return;
+            };
+            let pid = tab.player.as_ref().map(|p| p.id).unwrap_or(shared_pid);
+            (pid, tab.watch.info.clone(), tab.watch.loading)
+        };
+        if info.is_none() && !loading {
+            self.load_watch(tab_id, video_id, playlist, start);
+            return;
+        }
+        let video = if let Some(info) = &info {
+            VideoItem {
+                id: info.id.clone(),
+                title: info.title.clone(),
+                channel_name: info.channel.name.clone(),
+                channel_id: (!info.channel.id.is_empty()).then_some(info.channel.id.clone()),
+                channel_avatar: info.channel.avatar.clone(),
+                thumbnail: innertube::default_thumb(&info.id),
+                is_live: info.is_live,
+                ..Default::default()
+            }
+        } else {
+            let thumbnail = innertube::default_thumb(&video_id);
+            VideoItem {
+                id: video_id,
+                thumbnail,
+                ..Default::default()
+            }
+        };
+        let settings = store::settings_snapshot();
+        let effective_start = if settings.resume_playback && store::resume_position(&video.id).is_some() {
+            None
+        } else {
+            start
+        };
+        if let Some(p) = self.player_by_id_mut(pid) {
+            p.play(video, effective_start);
+            if let Some(info) = &info {
+                apply_watch_info_to_player(p, info, &settings);
+            }
+        }
+    }
+
     pub fn load_watch(
         &mut self,
         tab_id: u64,
@@ -1395,31 +1464,7 @@ impl AppState {
                 };
                 let settings = store::settings_snapshot();
                 if let Some(p) = state.player_by_id_mut(pid) {
-                    if let Some(v) = &mut p.video {
-                        if v.id == info.id {
-                            v.title = info.title.clone();
-                            v.channel_name = info.channel.name.clone();
-                            v.channel_id = Some(info.channel.id.clone());
-                            v.channel_avatar = info.channel.avatar.clone();
-                            v.is_live = info.is_live;
-                            store::history_fill_details(v);
-                            p.chapters = if info.chapters.is_empty() {
-                                innertube::chapters_from_description(&info.description)
-                            } else {
-                                info.chapters.clone()
-                            };
-                            p.heatmap = info.heatmap.clone();
-                            p.autoplay_next = info
-                                .related
-                                .iter()
-                                .filter_map(|i| i.as_video())
-                                .find(|rv| !store::is_filtered(rv, &settings))
-                                .cloned();
-                            if let Some(wpl) = &info.playlist {
-                                p.merge_playlist_window(wpl.items.clone(), &info.id);
-                            }
-                        }
-                    }
+                    apply_watch_info_to_player(p, &info, &settings);
                 }
                 let comments_tok = info.comments_token.clone();
                 let live_chat = info.live_chat.clone();
@@ -2262,4 +2307,34 @@ pub fn filter_items_for_channel(items: Vec<Item>, visited_channel_id: &str) -> V
             Item::Playlist(_) => true,
         })
         .collect()
+}
+
+fn apply_watch_info_to_player(p: &mut Player, info: &WatchInfo, settings: &store::Settings) {
+    let Some(v) = &mut p.video else {
+        return;
+    };
+    if v.id != info.id {
+        return;
+    }
+    v.title = info.title.clone();
+    v.channel_name = info.channel.name.clone();
+    v.channel_id = (!info.channel.id.is_empty()).then_some(info.channel.id.clone());
+    v.channel_avatar = info.channel.avatar.clone();
+    v.is_live = info.is_live;
+    store::history_fill_details(v);
+    p.chapters = if info.chapters.is_empty() {
+        innertube::chapters_from_description(&info.description)
+    } else {
+        info.chapters.clone()
+    };
+    p.heatmap = info.heatmap.clone();
+    p.autoplay_next = info
+        .related
+        .iter()
+        .filter_map(|i| i.as_video())
+        .find(|rv| !store::is_filtered(rv, settings))
+        .cloned();
+    if let Some(wpl) = &info.playlist {
+        p.merge_playlist_window(wpl.items.clone(), &info.id);
+    }
 }

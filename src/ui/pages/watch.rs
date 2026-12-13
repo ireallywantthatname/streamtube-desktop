@@ -98,6 +98,8 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
     let watch = &s.tab().watch;
     let pl = s.player();
     let settings = store::settings_snapshot();
+    let pl_matches = pl.video.as_ref().is_some_and(|v| v.id == watch.video_id);
+    let matching_video = pl.video.as_ref().filter(|v| v.id == watch.video_id);
 
     if let Some(err) = &watch.error {
         if watch.info.is_none() {
@@ -124,25 +126,25 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
         .info
         .as_ref()
         .map(|i| i.title.as_str())
-        .or_else(|| pl.video.as_ref().map(|v| v.title.as_str()))
+        .or_else(|| matching_video.map(|v| v.title.as_str()))
         .unwrap_or(if watch.loading { t("Loading…") } else { "" });
     let channel_name = watch
         .info
         .as_ref()
         .map(|i| i.channel.name.as_str())
-        .or_else(|| pl.video.as_ref().map(|v| v.channel_name.as_str()))
+        .or_else(|| matching_video.map(|v| v.channel_name.as_str()))
         .unwrap_or("");
     let channel_id = watch
         .info
         .as_ref()
         .map(|i| i.channel.id.clone())
-        .or_else(|| pl.channel_id.clone())
+        .or_else(|| pl_matches.then(|| pl.channel_id.clone()).flatten())
         .unwrap_or_default();
     let channel_avatar = watch
         .info
         .as_ref()
         .and_then(|i| i.channel.avatar.clone())
-        .or_else(|| pl.video.as_ref().and_then(|v| v.channel_avatar.clone()));
+        .or_else(|| matching_video.and_then(|v| v.channel_avatar.clone()));
     let subs_text = if settings.hide_subscriber_counts {
         ""
     } else {
@@ -185,24 +187,31 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
     let vid_id = watch.video_id.clone();
     let vid_like = vid_id.clone();
     let vid_dis = vid_id.clone();
-    let cur_video = pl.video.clone().unwrap_or_else(|| crate::api::types::VideoItem {
-        id: vid_id.clone(),
-        title: title.to_string(),
-        channel_name: channel_name.to_string(),
-        channel_id: (!channel_id.is_empty()).then_some(channel_id.clone()),
-        ..Default::default()
-    });
+    let cur_video = matching_video
+        .cloned()
+        .unwrap_or_else(|| crate::api::types::VideoItem {
+            id: vid_id.clone(),
+            title: title.to_string(),
+            channel_name: channel_name.to_string(),
+            channel_id: (!channel_id.is_empty()).then_some(channel_id.clone()),
+            channel_avatar: channel_avatar.clone(),
+            thumbnail: innertube::default_thumb(&vid_id),
+            ..Default::default()
+        });
     let v_save = cur_video.clone();
     let v_dl = cur_video.clone();
     let v_tr = cur_video.clone();
-    let tr_tracks = pl
-        .streams
-        .as_ref()
-        .map(|st| st.captions.clone())
-        .unwrap_or_default();
+    let tr_tracks = if pl_matches {
+        pl.streams
+            .as_ref()
+            .map(|st| st.captions.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let share_id = vid_id.clone();
     let share_title = title.to_string();
-    let share_time = pl.time;
+    let share_time = if pl_matches { pl.time } else { 0.0 };
 
     let actions = row()
         .gap(8.0)
@@ -461,7 +470,7 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                         ),
                 );
             }
-            if !pl.chapters.is_empty() && !settings.hide_chapters {
+            if pl_matches && !pl.chapters.is_empty() && !settings.hide_chapters {
                 desc_box = desc_box.child(row().pt(4.0).child(widgets::pill_btn(
                     "w-view-chapters",
                     t("View all chapters"),
@@ -474,9 +483,9 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                 )));
             }
             sec = sec.child(desc_box);
-        } else if let Some(stream_desc) = pl
-            .streams
-            .as_ref()
+        } else if let Some(stream_desc) = pl_matches
+            .then_some(pl.streams.as_ref())
+            .flatten()
             .map(|st| st.description.as_str())
             .filter(|d| !d.is_empty())
         {
@@ -912,6 +921,7 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
     let watch = &s.tab().watch;
     let pl = s.player();
     let settings = store::settings_snapshot();
+    let pl_matches = pl.video.as_ref().is_some_and(|v| v.id == watch.video_id);
 
     let mut tabs_row = row().w_full().gap(6.0);
     tabs_row = tabs_row.child(widgets::pill_btn(
@@ -922,7 +932,7 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
         p,
         |s: &mut AppState, _| s.tab_mut().watch.side_panel = WatchSidePanel::UpNext,
     ));
-    if !pl.chapters.is_empty() && !settings.hide_chapters {
+    if pl_matches && !pl.chapters.is_empty() && !settings.hide_chapters {
         tabs_row = tabs_row.child(widgets::pill_btn(
             "sp-chapters",
             t("Chapters"),
@@ -947,42 +957,44 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
 
     match watch.side_panel {
         WatchSidePanel::Chapters => {
-            for (i, ch) in pl.chapters.iter().enumerate() {
-                let start = ch.start;
-                let active = pl
-                    .current_chapter()
-                    .is_some_and(|c| (c.start - start).abs() < 0.5);
-                let mut ch_row = row()
-                    .key(format!("ch-{i}"))
-                    .w_full()
-                    .padding(10.0)
-                    .gap(10.0)
-                    .center_y()
-                    .radius(10.0)
-                    .fill(if active { p.surface2 } else { p.surface })
-                    .hover(p.hover)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut AppState| s.player_mut().seek_to(start));
-                if let Some(thumb) = &ch.thumbnail {
-                    if let Some(px) = url_pixels(thumb) {
-                        ch_row = ch_row.child(
-                            el().size(64.0, 36.0)
-                                .radius(6.0)
-                                .clip_rounded(6.0)
-                                .pixels_fit(&px, SurfaceFit::Fill),
-                        );
+            if pl_matches {
+                for (i, ch) in pl.chapters.iter().enumerate() {
+                    let start = ch.start;
+                    let active = pl
+                        .current_chapter()
+                        .is_some_and(|c| (c.start - start).abs() < 0.5);
+                    let mut ch_row = row()
+                        .key(format!("ch-{i}"))
+                        .w_full()
+                        .padding(10.0)
+                        .gap(10.0)
+                        .center_y()
+                        .radius(10.0)
+                        .fill(if active { p.surface2 } else { p.surface })
+                        .hover(p.hover)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut AppState| s.player_mut().seek_to(start));
+                    if let Some(thumb) = &ch.thumbnail {
+                        if let Some(px) = url_pixels(thumb) {
+                            ch_row = ch_row.child(
+                                el().size(64.0, 36.0)
+                                    .radius(6.0)
+                                    .clip_rounded(6.0)
+                                    .pixels_fit(&px, SurfaceFit::Fill),
+                            );
+                        }
                     }
+                    side = side.child(
+                        ch_row
+                            .child(widgets::badge(
+                                format_duration(start as u64),
+                                p.accent.alpha(0.2),
+                                p.accent,
+                                p,
+                            ))
+                            .child(text(ch.title.as_str()).font(p.body()).color(p.text).wrap()),
+                    );
                 }
-                side = side.child(
-                    ch_row
-                        .child(widgets::badge(
-                            format_duration(start as u64),
-                            p.accent.alpha(0.2),
-                            p.accent,
-                            p,
-                        ))
-                        .child(text(ch.title.as_str()).font(p.body()).color(p.text).wrap()),
-                );
             }
         }
         WatchSidePanel::LiveChat => {
