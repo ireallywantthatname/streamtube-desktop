@@ -731,10 +731,10 @@ impl Player {
                 true
             }
             MpvEvent::EndFile { eof, error } => {
-                if self.loading {
-                    return false;
-                }
                 if let Some(err) = error {
+                    if self.video.is_none() || self.streams.is_none() {
+                        return false;
+                    }
                     if self.is_live() && self.live_rejoins < 3 {
                         self.live_rejoins += 1;
                         if let Some(v) = self.video.clone() {
@@ -742,13 +742,16 @@ impl Player {
                         }
                         return true;
                     }
-                    if self.recover_stale_streams() {
+                    if !self.is_live() && self.recover_stale_streams() {
                         return true;
                     }
                     self.error = Some(err);
                     self.buffering = false;
                     self.loading = false;
                     return true;
+                }
+                if self.loading {
+                    return false;
                 }
                 if eof {
                     return self.on_ended();
@@ -1718,5 +1721,71 @@ mod tests {
         assert!(!p.eof);
         assert!(!p.ended_event);
         assert!(p.last_sb_skip.is_none());
+    }
+
+    fn test_stream_info(id: &str, is_live: bool) -> Arc<StreamInfo> {
+        Arc::new(StreamInfo {
+            id: id.into(),
+            title: "Test".into(),
+            author: "Channel".into(),
+            channel_id: String::new(),
+            length_secs: 120,
+            view_count: None,
+            description: String::new(),
+            is_live,
+            hls_url: None,
+            video: Vec::new(),
+            audio: Vec::new(),
+            muxed: Vec::new(),
+            captions: Vec::new(),
+            original_language: None,
+            default_caption_index: None,
+            storyboard: None,
+            loudness_db: None,
+            source: "test",
+            hls_only: false,
+            endscreen: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn load_time_endfile_errors_recover_and_surface_while_loading() {
+        let mut p = Player::new();
+        p.video = Some(VideoItem {
+            id: "test-load-err".into(),
+            ..Default::default()
+        });
+        p.loading = true;
+        p.buffering = true;
+
+        assert!(!p.on_mpv_event(MpvEvent::EndFile {
+            eof: false,
+            error: Some("early stop".into()),
+        }));
+        assert!(p.loading);
+        assert!(p.error.is_none());
+
+        p.streams = Some(test_stream_info("test-load-err", false));
+        assert!(!p.on_mpv_event(MpvEvent::EndFile {
+            eof: false,
+            error: None,
+        }));
+        assert!(p.loading);
+
+        assert!(p.on_mpv_event(MpvEvent::EndFile {
+            eof: false,
+            error: Some("http 403".into()),
+        }));
+        assert_eq!(p.stale_retries, 1);
+        assert!(p.loading);
+        assert!(p.error.is_none());
+
+        assert!(p.on_mpv_event(MpvEvent::EndFile {
+            eof: false,
+            error: Some("http 403 again".into()),
+        }));
+        assert!(!p.loading);
+        assert!(!p.buffering);
+        assert_eq!(p.error.as_deref(), Some("http 403 again"));
     }
 }
