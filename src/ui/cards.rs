@@ -1,29 +1,103 @@
 use super::image_cache::url_pixels;
 use super::state::{AppState, ContextMenu, Modal};
 use super::{Pal, Route, icon};
-use crate::api::innertube;
+use crate::api::{auth, innertube, services, streams};
 use crate::api::types::{ChannelItem, PlaylistItem, VideoItem};
 use crate::i18n::t;
 use crate::store;
+use parking_lot::Mutex;
 use rune::tok::motion;
 use rune::{Color, Cursor, El, SurfaceFit, Tx, col, el, row, text};
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock, mpsc};
 
-fn thumbnail_radius() -> f32 {
-    store::settings_snapshot().thumb_radius
+static DEARROW_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static DEARROW_TX: OnceLock<mpsc::Sender<String>> = OnceLock::new();
+
+fn request_dearrow(video_id: &str) {
+    let inflight = DEARROW_INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let mut set = inflight.lock();
+        if set.len() > 256 || !set.insert(video_id.to_string()) {
+            return;
+        }
+    }
+    let tx = DEARROW_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<String>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..2 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name("dearrow".into())
+                .spawn(move || loop {
+                    let Ok(id) = rx.lock().recv() else { break };
+                    let _ = services::dearrow_branding(&id);
+                    if let Some(set) = DEARROW_INFLIGHT.get() {
+                        set.lock().remove(&id);
+                    }
+                    crate::events::refresh();
+                });
+        }
+        tx
+    });
+    let _ = tx.send(video_id.to_string());
+}
+
+pub fn video_route(video: &VideoItem) -> Route {
+    if video.is_short && !store::settings_snapshot().shorts_in_player {
+        return Route::Shorts(Some(video.id.clone()));
+    }
+    Route::Watch {
+        id: video.id.clone(),
+        playlist: video.playlist_id.clone(),
+        start: None,
+    }
 }
 
 pub fn video_card(key: String, video: &VideoItem, width: f32, p: Pal, s: &AppState) -> El {
+    let settings = store::settings_snapshot();
     let thumb_h = (width * 9.0 / 16.0).round();
-    let rad = thumbnail_radius();
-    let thumb_url = if video.thumbnail.is_empty() {
+    let rad = settings.thumb_radius;
+
+    let mut display_title = video.title.clone();
+    let mut thumb_url = if video.thumbnail.is_empty() {
         innertube::default_thumb(&video.id)
     } else {
         video.thumbnail.clone()
     };
+
+    if (settings.dearrow_titles || settings.dearrow_thumbnails) && !video.is_live {
+        match services::branding_cached(&video.id) {
+            Some(Some(b)) => {
+                if settings.dearrow_titles {
+                    if let Some(t_str) = b.title.filter(|t| !t.is_empty()) {
+                        display_title = t_str;
+                    }
+                }
+                if settings.dearrow_thumbnails {
+                    if let Some(ts) = b.thumbnail_time {
+                        thumb_url = services::dearrow_thumbnail_url(&video.id, ts);
+                    }
+                }
+            }
+            Some(None) => {}
+            None => request_dearrow(&video.id),
+        }
+    }
+
     let previewing = s.preview.showing() == Some(video.id.as_str());
-    let progress = store::resume_position(&video.id)
-        .zip(video.duration_secs.filter(|d| *d > 0))
-        .map(|(pos, dur)| (pos as f32 / dur as f32).clamp(0.0, 1.0));
+    let progress = s.cached_progress.get(&video.id).and_then(|&(pos, dur)| {
+        if store::is_watched(pos, dur) {
+            Some(1.0_f32)
+        } else if dur > 0.0 {
+            Some((pos / dur).clamp(0.0, 1.0) as f32)
+        } else {
+            video
+                .duration_secs
+                .filter(|d| *d > 0)
+                .map(|d| (pos as f32 / d as f32).clamp(0.0, 1.0))
+        }
+    });
 
     let mut thumb = el()
         .key(format!("{key}/thumb"))
@@ -40,25 +114,38 @@ pub fn video_card(key: String, video: &VideoItem, width: f32, p: Pal, s: &AppSta
 
     if video.is_live {
         thumb = thumb.child(
-            el().key(format!("{key}/live"))
-                .absolute(width - 48.0, thumb_h - 24.0)
+            row()
+                .key(format!("{key}/live-row"))
+                .absolute(0.0, thumb_h - 26.0)
+                .w(width)
                 .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(Color::srgb(0xcc0000))
-                .child(text("LIVE").font(p.caption()).color(Color::WHITE)),
+                .justify_end()
+                .child(
+                    el().key(format!("{key}/live"))
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(Color::srgb(0xcc0000))
+                        .child(text("LIVE").font(p.caption()).color(Color::WHITE)),
+                ),
         );
     } else if let Some(dur) = &video.duration_text {
         if !dur.is_empty() {
-            let est_w = (dur.len() as f32 * 7.2 + 12.0).max(34.0);
             thumb = thumb.child(
-                el().key(format!("{key}/dur"))
-                    .absolute((width - est_w - 6.0).max(4.0), thumb_h - 24.0)
-                    .px(5.0)
-                    .py(2.0)
-                    .radius(4.0)
-                    .fill(Color::BLACK.alpha(0.82))
-                    .child(text(dur.as_str()).font(p.caption()).color(Color::WHITE)),
+                row()
+                    .key(format!("{key}/dur-row"))
+                    .absolute(0.0, thumb_h - 26.0)
+                    .w(width)
+                    .px(6.0)
+                    .justify_end()
+                    .child(
+                        el().key(format!("{key}/dur"))
+                            .px(5.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(Color::BLACK.alpha(0.82))
+                            .child(text(dur.as_str()).font(p.caption()).color(Color::WHITE)),
+                    ),
             );
         }
     }
@@ -81,8 +168,8 @@ pub fn video_card(key: String, video: &VideoItem, width: f32, p: Pal, s: &AppSta
         }
     }
 
-    let show_avatars = !store::settings_snapshot().hide_channel_avatars;
-    let show_views = !store::settings_snapshot().hide_view_counts;
+    let show_avatars = !settings.hide_channel_avatars;
+    let show_views = !settings.hide_view_counts;
 
     let mut meta_parts = Vec::new();
     if show_views {
@@ -102,15 +189,17 @@ pub fn video_card(key: String, video: &VideoItem, width: f32, p: Pal, s: &AppSta
     let v_open = video.clone();
     let v_mid = video.clone();
     let v_ctx = video.clone();
+    let v_more = video.clone();
     let v_hover_id = video.id.clone();
     let ch_id = video.channel_id.clone();
+    let av_ch_id = video.channel_id.clone();
 
     let mut info_col = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(3.0)
         .child(
-            text(video.title.as_str())
+            text(display_title)
                 .font(p.body_bold())
                 .color(p.text)
                 .wrap(),
@@ -124,9 +213,11 @@ pub fn video_card(key: String, video: &VideoItem, width: f32, p: Pal, s: &AppSta
                 .truncate(),
         );
         if let Some(cid) = ch_id {
-            ch_el = ch_el.cursor(Cursor::Pointer).on_press(move |s: &mut AppState, tx: &mut Tx| {
-                s.navigate(Route::Channel(cid.clone()), tx);
-            });
+            ch_el = ch_el
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.navigate(Route::Channel(cid.clone()), tx);
+                });
         }
         info_col = info_col.child(ch_el);
     }
@@ -145,17 +236,51 @@ pub fn video_card(key: String, video: &VideoItem, width: f32, p: Pal, s: &AppSta
         );
     }
 
+    let more_btn = el()
+        .key(format!("{key}/more"))
+        .role("button")
+        .label(t("More actions"))
+        .size(26.0, 26.0)
+        .radius(13.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .hover(p.hover)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            let (x, y) = tx
+                .press_point()
+                .map(|pt| (pt.window_x, pt.window_y))
+                .unwrap_or((s.viewport.0 * 0.5, s.viewport.1 * 0.5));
+            s.context_menu = Some(ContextMenu {
+                x,
+                y,
+                video: Some(v_more.clone()),
+                for_player: false,
+            });
+        })
+        .child(icon("more-vertical", 15.0, p.text2));
+
     let mut bottom = row().w_full().gap(10.0).pt(8.0);
     if show_avatars {
-        let mut av = el().size(34.0, 34.0).radius(17.0).clip_rounded(17.0).fill(p.surface2);
+        let mut av = el()
+            .size(34.0, 34.0)
+            .radius(17.0)
+            .clip_rounded(17.0)
+            .fill(p.surface2);
         if let Some(url) = &video.channel_avatar {
             if let Some(px) = url_pixels(url) {
                 av = av.pixels_fit(&px, SurfaceFit::Fill);
             }
         }
+        if let Some(cid) = av_ch_id {
+            av = av
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.navigate(Route::Channel(cid.clone()), tx);
+                });
+        }
         bottom = bottom.child(av);
     }
-    bottom = bottom.child(info_col);
+    bottom = bottom.child(info_col).child(more_btn);
 
     col()
         .key(key)
@@ -164,6 +289,9 @@ pub fn video_card(key: String, video: &VideoItem, width: f32, p: Pal, s: &AppSta
         .cursor(Cursor::Pointer)
         .motion(motion::SNAPPY)
         .on_hover_change(move |s: &mut AppState, inside, _| {
+            if inside {
+                streams::prefetch_on_hover(&v_hover_id);
+            }
             let main_playing = s.player().video.is_some() && !s.player().paused && !s.player().eof;
             s.preview.hover(&v_hover_id, inside, main_playing);
         })
@@ -171,14 +299,7 @@ pub fn video_card(key: String, video: &VideoItem, width: f32, p: Pal, s: &AppSta
             s.open_video(v_open.clone(), None, None, tx);
         })
         .on_middle_press(move |s: &mut AppState| {
-            s.open_tab(
-                Route::Watch {
-                    id: v_mid.id.clone(),
-                    playlist: None,
-                    start: None,
-                },
-                false,
-            );
+            s.open_tab(video_route(&v_mid), false);
         })
         .on_secondary_press(move |s: &mut AppState, p, _| {
             s.context_menu = Some(ContextMenu {
@@ -193,7 +314,21 @@ pub fn video_card(key: String, video: &VideoItem, width: f32, p: Pal, s: &AppSta
 }
 
 pub fn compact_video_row(key: String, video: &VideoItem, active: bool, p: Pal) -> El {
-    let thumb_w = store::settings_snapshot().up_next_thumbnail_width as f32;
+    let v_open = video.clone();
+    compact_video_row_with_press(key, video, active, p, move |s: &mut AppState, tx: &mut Tx| {
+        s.open_video(v_open.clone(), None, None, tx);
+    })
+}
+
+pub fn compact_video_row_with_press(
+    key: String,
+    video: &VideoItem,
+    active: bool,
+    p: Pal,
+    on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> El {
+    let settings = store::settings_snapshot();
+    let thumb_w = settings.up_next_thumbnail_width as f32;
     let thumb_h = (thumb_w * 9.0 / 16.0).round();
     let thumb_url = video
         .compact_thumbnail
@@ -214,30 +349,51 @@ pub fn compact_video_row(key: String, video: &VideoItem, active: bool, p: Pal) -
     if let Some(px) = url_pixels(&thumb_url) {
         thumb = thumb.pixels_fit(&px, SurfaceFit::Fill);
     }
-    if let Some(dur) = &video.duration_text {
+    if video.is_live {
+        thumb = thumb.child(
+            row()
+                .absolute(0.0, thumb_h - 22.0)
+                .w(thumb_w)
+                .px(4.0)
+                .justify_end()
+                .child(
+                    el().px(4.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .fill(Color::srgb(0xcc0000))
+                        .child(text("LIVE").font(p.caption()).color(Color::WHITE)),
+                ),
+        );
+    } else if let Some(dur) = &video.duration_text {
         if !dur.is_empty() {
-            let est_w = (dur.len() as f32 * 6.8 + 10.0).max(30.0);
             thumb = thumb.child(
-                el().absolute((thumb_w - est_w - 4.0).max(2.0), thumb_h - 21.0)
+                row()
+                    .absolute(0.0, thumb_h - 22.0)
+                    .w(thumb_w)
                     .px(4.0)
-                    .py(1.0)
-                    .radius(4.0)
-                    .fill(Color::BLACK.alpha(0.82))
-                    .child(text(dur.as_str()).font(p.caption()).color(Color::WHITE)),
+                    .justify_end()
+                    .child(
+                        el().px(4.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(Color::BLACK.alpha(0.82))
+                            .child(text(dur.as_str()).font(p.caption()).color(Color::WHITE)),
+                    ),
             );
         }
     }
 
-    let v_open = video.clone();
     let v_mid = video.clone();
     let v_ctx = video.clone();
     let mut meta = video.channel_name.clone();
-    if let Some(views) = &video.views_text {
-        if !views.is_empty() {
-            if !meta.is_empty() {
-                meta.push_str(" · ");
+    if !settings.hide_view_counts {
+        if let Some(views) = &video.views_text {
+            if !views.is_empty() {
+                if !meta.is_empty() {
+                    meta.push_str(" · ");
+                }
+                meta.push_str(views);
             }
-            meta.push_str(views);
         }
     }
 
@@ -250,18 +406,9 @@ pub fn compact_video_row(key: String, video: &VideoItem, active: bool, p: Pal) -
         .fill(if active { p.surface2 } else { Color::TRANSPARENT })
         .hover(p.surface)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            s.open_video(v_open.clone(), None, None, tx);
-        })
+        .on_press(on_press)
         .on_middle_press(move |s: &mut AppState| {
-            s.open_tab(
-                Route::Watch {
-                    id: v_mid.id.clone(),
-                    playlist: None,
-                    start: None,
-                },
-                false,
-            );
+            s.open_tab(video_route(&v_mid), false);
         })
         .on_secondary_press(move |s: &mut AppState, p, _| {
             s.context_menu = Some(ContextMenu {
@@ -282,16 +429,24 @@ pub fn compact_video_row(key: String, video: &VideoItem, active: bool, p: Pal) -
         )
 }
 
-pub fn channel_row(key: String, ch: &ChannelItem, p: Pal) -> El {
+pub fn channel_row(key: String, ch: &ChannelItem, p: Pal, s: &AppState) -> El {
     let cid = ch.id.clone();
-    let mut av = el().size(64.0, 64.0).radius(32.0).clip_rounded(32.0).fill(p.surface);
+    let mut av = el()
+        .size(64.0, 64.0)
+        .radius(32.0)
+        .clip_rounded(32.0)
+        .fill(p.surface);
     if let Some(url) = &ch.avatar {
         if let Some(px) = url_pixels(url) {
             av = av.pixels_fit(&px, SurfaceFit::Fill);
         }
     }
-    let sub_text = ch.subscribers_text.as_deref().unwrap_or("");
-    let subscribed = store::is_subscribed(&ch.id);
+    let sub_text = if store::settings_snapshot().hide_subscriber_counts {
+        ""
+    } else {
+        ch.subscribers_text.as_deref().unwrap_or("")
+    };
+    let subscribed = s.cached_sub_ids.contains(&ch.id);
     let sub_id = ch.id.clone();
     let sub_name = ch.name.clone();
     let sub_av = ch.avatar.clone();
@@ -331,12 +486,25 @@ pub fn channel_row(key: String, ch: &ChannelItem, p: Pal) -> El {
             !subscribed,
             p,
             move |s: &mut AppState, _| {
-                if store::is_subscribed(&sub_id) {
+                if crate::incognito::active() {
+                    s.push_toast(t("Subscriptions are paused in Incognito"));
+                    return;
+                }
+                let was_sub = store::is_subscribed(&sub_id);
+                if was_sub {
                     store::unsubscribe(&sub_id);
                     s.push_toast(t("Unsubscribed"));
                 } else {
                     store::subscribe(&sub_id, &sub_name, sub_av.as_deref());
                     s.push_toast(t("Subscribed"));
+                }
+                s.refresh_store_caches();
+                if auth::signed_in() {
+                    let id = sub_id.clone();
+                    let on = !was_sub;
+                    std::thread::spawn(move || {
+                        let _ = auth::subscribe(&id, on);
+                    });
                 }
             },
         ))
@@ -358,14 +526,21 @@ pub fn playlist_card(key: String, pl: &PlaylistItem, width: f32, p: Pal) -> El {
     if let Some(cnt) = &pl.video_count_text {
         thumb = thumb.child(
             row()
-                .absolute(width - 84.0, thumb_h - 26.0)
-                .px(8.0)
-                .py(3.0)
-                .gap(4.0)
-                .radius(6.0)
-                .fill(Color::BLACK.alpha(0.8))
-                .child(icon("list-video", 14.0, Color::WHITE))
-                .child(text(cnt.as_str()).font(p.caption()).color(Color::WHITE)),
+                .absolute(0.0, thumb_h - 28.0)
+                .w(width)
+                .px(6.0)
+                .justify_end()
+                .child(
+                    row()
+                        .px(8.0)
+                        .py(3.0)
+                        .gap(4.0)
+                        .radius(6.0)
+                        .fill(Color::BLACK.alpha(0.8))
+                        .center_y()
+                        .child(icon("list-video", 14.0, Color::WHITE))
+                        .child(text(cnt.as_str()).font(p.caption()).color(Color::WHITE)),
+                ),
         );
     }
     col()

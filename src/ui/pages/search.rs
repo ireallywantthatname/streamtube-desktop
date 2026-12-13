@@ -61,7 +61,7 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                 page = page.child(compact_video_row(format!("sv-{i}-{}", v.id), v, false, p));
             }
             Item::Channel(ch) => {
-                page = page.child(channel_row(format!("sc-{i}-{}", ch.id), ch, p));
+                page = page.child(channel_row(format!("sc-{i}-{}", ch.id), ch, p, s));
             }
             Item::Playlist(pl) => {
                 page = page.child(playlist_card(format!("sp-{i}-{}", pl.id), pl, 320.0, p));

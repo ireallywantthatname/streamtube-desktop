@@ -1,3 +1,4 @@
+use super::cards::video_route;
 use super::music;
 use super::pages;
 use super::pip;
@@ -6,9 +7,9 @@ use super::transcript_menu;
 use super::{Pal, Route, icon, widgets};
 use crate::api::{auth, innertube};
 use crate::downloads;
-use crate::events::{self, AppEvent};
+use crate::events::{self, AppEvent, dispatch};
 use crate::i18n::t;
-use crate::media_session::{Command as MediaCommand, Snapshot};
+use crate::media_session::{Command as MediaCommand, Snapshot, State as MediaState};
 use crate::player::aspect;
 use crate::player::controller::KeyboardFeedback;
 use crate::store;
@@ -130,6 +131,8 @@ pub fn setup(s: &mut AppState, waker: Waker) {
     crate::tray::sync_enabled();
     super::app_icon::apply();
     crate::updater::check_on_startup();
+    s.refresh_store_caches();
+    s.refresh_tool_caches();
     s.ensure_current_route_loaded();
 }
 
@@ -216,29 +219,137 @@ pub fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    s.refresh_store_caches();
+    s.refresh_tool_caches();
+
     let now = Instant::now();
+    if let Some(due) = s.search_suggest_due {
+        if now >= due {
+            s.fire_search_suggestions();
+        }
+    }
+
+    if let Some(since) = s.space_down_at {
+        if since.elapsed() >= Duration::from_millis(280) && s.player().boost.is_none() {
+            s.player_mut().start_boost();
+            s.show_feedback(KeyboardFeedback::Speed(2.0));
+            changed = true;
+        }
+    }
+
     let before_toasts = s.toasts.len();
     s.toasts.retain(|t| t.expires > now);
     if s.toasts.len() != before_toasts {
         changed = true;
     }
 
-    if s.player().ended_event {
-        s.player_mut().ended_event = false;
-        if store::settings_snapshot().exit_fullscreen_at_end && s.fullscreen {
+    let settings = store::settings_snapshot();
+    let active_idx = s.active_tab.min(s.tabs.len().saturating_sub(1));
+    let mut ended_players: Vec<(usize, bool)> = Vec::new();
+    if s.shared_player.ended_event {
+        s.shared_player.ended_event = false;
+        ended_players.push((active_idx, true));
+    }
+    for (idx, tab) in s.tabs.iter_mut().enumerate() {
+        if let Some(p) = &mut tab.player {
+            if p.ended_event {
+                p.ended_event = false;
+                ended_players.push((idx, false));
+            }
+        }
+    }
+
+    for (tab_idx, is_shared) in ended_players {
+        let is_active = tab_idx == active_idx;
+        let route = s.tabs[tab_idx].route();
+        if matches!(route, Route::Shorts(_)) {
+            if is_active {
+                if settings.shorts_autoadvance {
+                    pages::shorts::step(s, 1);
+                } else {
+                    s.player_mut().seek_to(0.0);
+                    s.player_mut().set_paused(false);
+                }
+            }
+            changed = true;
+            continue;
+        }
+        let has_queue_next = if is_shared {
+            s.shared_player.has_next_in_queue()
+        } else {
+            s.tabs[tab_idx]
+                .player
+                .as_ref()
+                .is_some_and(crate::player::controller::Player::has_next_in_queue)
+        };
+        let mut started_next = false;
+        if has_queue_next || settings.autoplay_next {
+            if is_active {
+                let before_id = s.player().video.as_ref().map(|v| v.id.clone());
+                s.play_next(tx);
+                started_next = s.player().video.as_ref().map(|v| v.id.clone()) != before_id;
+            } else if let Some(p) = &mut s.tabs[tab_idx].player {
+                if let Some(next) = p.next_video() {
+                    p.play(next, None);
+                    started_next = true;
+                }
+            }
+        }
+        if is_active && !started_next && settings.exit_fullscreen_at_end && s.fullscreen {
             s.fullscreen = false;
             tx.set_full_screen(false);
-        }
-        if store::settings_snapshot().autoplay_next {
-            s.play_next(tx);
         }
         changed = true;
     }
 
-    let tab_id = s.tab().id;
-    if let Some(due) = s.tab().watch.chat_next_poll {
-        if now >= due {
-            s.poll_live_chat(tab_id);
+    let controls_vis = s.controls_visible();
+    let feedback_vis = s.player().active_feedback().is_some();
+    let sb_unskip_vis = s.player().active_sb_unskip().is_some();
+    if controls_vis != s.last_controls_visible
+        || feedback_vis != s.last_feedback_visible
+        || sb_unskip_vis != s.last_sb_unskip_visible
+    {
+        s.last_controls_visible = controls_vis;
+        s.last_feedback_visible = feedback_vis;
+        s.last_sb_unskip_visible = sb_unskip_vis;
+        changed = true;
+    }
+
+    let active_route = s.tab().route();
+    let active_shows_video = matches!(active_route, Route::Watch { .. } | Route::Shorts(_))
+        || s.pip_open
+        || s.miniplayer_open
+        || s.music_now_playing;
+    let active_uses_own = s.tabs[active_idx].player.is_some();
+    s.shared_player
+        .set_video_visible(!active_uses_own && active_shows_video);
+    for (i, tab) in s.tabs.iter_mut().enumerate() {
+        if let Some(p) = &mut tab.player {
+            p.set_video_visible(i == active_idx && active_shows_video);
+        }
+    }
+
+    let caption_margin = if controls_vis && !matches!(active_route, Route::Shorts(_)) {
+        64
+    } else {
+        22
+    };
+    {
+        let p = s.player_mut();
+        p.set_caption_margin(caption_margin);
+        if p.show_stats {
+            p.refresh_stats_async();
+        }
+    }
+
+    s.preview.tick_idle();
+
+    if matches!(active_route, Route::Watch { .. }) {
+        let tab_id = s.tab().id;
+        if let Some(due) = s.tab().watch.chat_next_poll {
+            if now >= due {
+                s.poll_live_chat(tab_id);
+            }
         }
     }
 
@@ -254,18 +365,26 @@ pub fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
         tx.set_title(title);
     }
 
-    if s.last_mpris_push.elapsed() >= Duration::from_millis(500) || changed {
+    let snap = Snapshot::of(s.player());
+    let playing = snap.as_ref().is_some_and(|sn| sn.state == MediaState::Playing);
+    let snap_changed = snap != s.last_mpris_snap;
+    if snap_changed || (playing && s.last_mpris_push.elapsed() >= Duration::from_secs(1)) {
         s.last_mpris_push = now;
-        let snap = Snapshot::of(s.player());
+        s.last_mpris_snap = snap.clone();
         let time = s.player().time;
         crate::mpris::publish(snap, time);
     }
 
     let active_video = s.any_playing_video();
     let has_timed = !s.toasts.is_empty()
-        || s.player().active_feedback().is_some()
-        || s.tab().watch.chat_next_poll.is_some();
-    if active_video || has_timed {
+        || feedback_vis
+        || sb_unskip_vis
+        || (controls_vis && Instant::now() < s.controls_until)
+        || s.search_suggest_due.is_some()
+        || (matches!(active_route, Route::Watch { .. }) && s.tab().watch.chat_next_poll.is_some());
+    if s.space_down_at.is_some() && s.player().boost.is_none() {
+        tx.wake_after(Duration::from_millis(80));
+    } else if active_video || has_timed {
         tx.wake_after(Duration::from_millis(250));
     }
 
@@ -318,44 +437,157 @@ pub fn flush_on_exit(s: &mut AppState, tx: &mut Tx) {
     crate::tray::remove();
 }
 
+pub fn on_key_up(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if matches!(&ev.key, Key::Text(raw) if raw == " ") {
+        if s.space_down_at.take().is_some() {
+            if s.player().boost.is_some() {
+                s.player_mut().end_boost();
+            } else if s.player().video.is_some() {
+                s.player_mut().toggle_pause();
+                let fb = if s.player().paused {
+                    KeyboardFeedback::Pause
+                } else {
+                    KeyboardFeedback::Play
+                };
+                s.show_feedback(fb);
+                s.bump_controls();
+            }
+            return true;
+        }
+    }
+    false
+}
+
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
+        if s.search_focused && !s.search_suggestions.is_empty() {
+            let count = s.search_suggestions.len().min(8);
+            match ev.key {
+                Key::Down => {
+                    let next = match s.search_selected {
+                        None => 0,
+                        Some(i) => (i + 1) % count,
+                    };
+                    s.search_selected = Some(next);
+                    return true;
+                }
+                Key::Up => {
+                    let next = match s.search_selected {
+                        None => count.saturating_sub(1),
+                        Some(0) => count.saturating_sub(1),
+                        Some(i) => i - 1,
+                    };
+                    s.search_selected = Some(next);
+                    return true;
+                }
+                Key::Enter => {
+                    if let Some(i) = s.search_selected {
+                        if let Some(q) = s.search_suggestions.get(i).cloned() {
+                            s.search_edit = rune::TextEdit::new(&q);
+                            s.submit_search(q, tx);
+                            tx.blur();
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if ev.key == Key::Escape {
+            tx.blur();
             s.search_focused = false;
+            s.search_selected = None;
+            if s.modal.is_some() {
+                s.close_modal();
+            }
             return true;
         }
         return false;
     }
 
+    if let Key::Command(c) = ev.key {
+        match c.to_ascii_lowercase() {
+            't' => {
+                s.open_tab(Route::Home, true);
+                return true;
+            }
+            'w' => {
+                let idx = s.active_tab;
+                s.close_tab(idx);
+                return true;
+            }
+            '1'..='8' => {
+                let n = (c as usize) - ('1' as usize);
+                s.switch_tab(n);
+                return true;
+            }
+            '9' => {
+                let last = s.tabs.len().saturating_sub(1);
+                s.switch_tab(last);
+                return true;
+            }
+            'r' => {
+                s.reload_current_route();
+                return true;
+            }
+            'l' | 'k' => {
+                s.search_focused = true;
+                s.fetch_search_suggestions();
+                tx.focus("search-input", true);
+                return true;
+            }
+            '+' | '=' => {
+                let cur = store::settings_snapshot().ui_scale;
+                let next = store::ui_scale_step(cur, 1);
+                store::update_settings(|st| st.ui_scale = next);
+                s.push_toast(format!("UI scale: {}%", (next * 100.0).round() as i32));
+                return true;
+            }
+            '-' => {
+                let cur = store::settings_snapshot().ui_scale;
+                let next = store::ui_scale_step(cur, -1);
+                store::update_settings(|st| st.ui_scale = next);
+                s.push_toast(format!("UI scale: {}%", (next * 100.0).round() as i32));
+                return true;
+            }
+            '0' => {
+                store::update_settings(|st| st.ui_scale = store::UI_SCALE_DEFAULT);
+                s.push_toast(t("UI scale: 100%"));
+                return true;
+            }
+            _ => {}
+        }
+    }
+
     if ev.mods.ctrl {
         match &ev.key {
-            Key::Text(k) => match shortcut_key(k).to_ascii_lowercase().as_str() {
-                "t" => {
-                    s.open_tab(Route::Home, true);
-                    return true;
-                }
-                "w" => {
-                    let idx = s.active_tab;
-                    s.close_tab(idx);
-                    return true;
-                }
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                    let n = k.parse::<usize>().unwrap_or(1).saturating_sub(1);
-                    s.switch_tab(n);
-                    return true;
-                }
-                _ => {}
-            },
             Key::Tab => {
-                let next = (s.active_tab + 1) % s.tabs.len().max(1);
+                let len = s.tabs.len().max(1);
+                let next = if ev.mods.shift {
+                    (s.active_tab + len - 1) % len
+                } else {
+                    (s.active_tab + 1) % len
+                };
                 s.switch_tab(next);
                 return true;
             }
-            Key::Left => {
+            Key::PageUp => {
+                let len = s.tabs.len().max(1);
+                let prev = (s.active_tab + len - 1) % len;
+                s.switch_tab(prev);
+                return true;
+            }
+            Key::PageDown => {
+                let len = s.tabs.len().max(1);
+                let next = (s.active_tab + 1) % len;
+                s.switch_tab(next);
+                return true;
+            }
+            Key::Left if s.player().video.is_some() => {
                 s.player_mut().seek_chapter(-1);
                 return true;
             }
-            Key::Right => {
+            Key::Right if s.player().video.is_some() => {
                 s.player_mut().seek_chapter(1);
                 return true;
             }
@@ -377,10 +609,28 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
+    let has_video = s.player().video.is_some();
+    let route = s.tab().route();
+    let in_video_view = matches!(route, Route::Watch { .. } | Route::Shorts(_))
+        || s.fullscreen
+        || s.windowed_fullscreen;
+
     match &ev.key {
+        Key::BrowserBack => {
+            s.go_back(tx);
+            true
+        }
+        Key::BrowserForward => {
+            s.go_forward(tx);
+            true
+        }
+        Key::Function(5) => {
+            s.reload_current_route();
+            true
+        }
         Key::Escape => {
             if s.modal.is_some() {
-                s.modal = None;
+                s.close_modal();
                 return true;
             }
             if s.context_menu.is_some() {
@@ -400,65 +650,106 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 tx.set_full_screen(false);
                 return true;
             }
+            if s.windowed_fullscreen {
+                s.windowed_fullscreen = false;
+                return true;
+            }
             false
         }
-        Key::Media(MediaKey::PlayPause) => {
+        Key::Media(MediaKey::PlayPause) if has_video => {
             s.player_mut().toggle_pause();
             true
         }
-        Key::Media(MediaKey::Play) => {
+        Key::Media(MediaKey::Play) if has_video => {
             s.player_mut().set_paused(false);
             true
         }
-        Key::Media(MediaKey::Pause | MediaKey::Stop) => {
+        Key::Media(MediaKey::Pause | MediaKey::Stop) if has_video => {
             s.player_mut().set_paused(true);
             true
         }
-        Key::Media(MediaKey::Next) => {
+        Key::Media(MediaKey::Next) if has_video => {
             s.play_next(tx);
             true
         }
-        Key::Media(MediaKey::Previous) => {
+        Key::Media(MediaKey::Previous) if has_video => {
             s.play_previous(tx);
             true
         }
-        Key::Left => {
-            s.player_mut().seek_by(-5.0);
-            s.show_feedback(KeyboardFeedback::Seek(-5.0));
+        Key::Home if has_video && in_video_view => {
+            s.player_mut().seek_to(0.0);
             s.bump_controls();
             true
         }
-        Key::Right => {
-            s.player_mut().seek_by(5.0);
-            s.show_feedback(KeyboardFeedback::Seek(5.0));
+        Key::End if has_video && in_video_view => {
+            let dur = s.player().duration;
+            if dur > 1.0 {
+                s.player_mut().seek_to((dur - 1.0).max(0.0));
+                s.bump_controls();
+                return true;
+            }
+            false
+        }
+        Key::Left if has_video && in_video_view => {
+            let step = store::settings_snapshot().seek_step as f64;
+            s.player_mut().seek_by(-step);
+            s.show_feedback(KeyboardFeedback::Seek(-step));
+            s.bump_controls();
+            true
+        }
+        Key::Right if has_video && in_video_view => {
+            let step = store::settings_snapshot().seek_step as f64;
+            s.player_mut().seek_by(step);
+            s.show_feedback(KeyboardFeedback::Seek(step));
             s.bump_controls();
             true
         }
         Key::Up => {
-            if matches!(s.tab().route(), Route::Shorts(_)) {
+            if matches!(route, Route::Shorts(_)) {
                 pages::shorts::step(s, -1);
                 return true;
             }
-            let v = (s.player().volume + 5.0).clamp(0.0, 100.0);
-            s.player_mut().set_volume(v);
-            s.show_feedback(KeyboardFeedback::Volume(v));
-            true
+            if has_video && in_video_view {
+                let v = (s.player().volume + 5.0).clamp(0.0, 100.0);
+                s.player_mut().set_volume(v);
+                s.show_feedback(KeyboardFeedback::Volume(v));
+                return true;
+            }
+            false
         }
         Key::Down => {
-            if matches!(s.tab().route(), Route::Shorts(_)) {
+            if matches!(route, Route::Shorts(_)) {
                 pages::shorts::step(s, 1);
                 return true;
             }
-            let v = (s.player().volume - 5.0).clamp(0.0, 100.0);
-            s.player_mut().set_volume(v);
-            s.show_feedback(KeyboardFeedback::Volume(v));
-            true
+            if has_video && in_video_view {
+                let v = (s.player().volume - 5.0).clamp(0.0, 100.0);
+                s.player_mut().set_volume(v);
+                s.show_feedback(KeyboardFeedback::Volume(v));
+                return true;
+            }
+            false
         }
-        Key::Text(raw) => {
+        Key::Text(raw) if !ev.mods.ctrl && !ev.mods.alt => {
             let mapped = shortcut_key(raw);
             let lower = mapped.to_ascii_lowercase();
+            if lower == "/" {
+                s.search_focused = true;
+                s.fetch_search_suggestions();
+                tx.focus("search-input", true);
+                return true;
+            }
+            if !has_video {
+                return false;
+            }
             match lower.as_str() {
-                " " | "k" => {
+                " " => {
+                    if s.space_down_at.is_none() {
+                        s.space_down_at = Some(Instant::now());
+                    }
+                    true
+                }
+                "k" => {
                     s.player_mut().toggle_pause();
                     let fb = if s.player().paused {
                         KeyboardFeedback::Pause
@@ -487,12 +778,44 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 "f" => {
                     s.fullscreen = !s.fullscreen;
+                    if s.fullscreen {
+                        s.windowed_fullscreen = false;
+                    }
                     tx.set_full_screen(s.fullscreen);
+                    true
+                }
+                "'" => {
+                    if s.fullscreen {
+                        s.fullscreen = false;
+                        tx.set_full_screen(false);
+                    }
+                    s.windowed_fullscreen = !s.windowed_fullscreen;
                     true
                 }
                 "t" => {
                     s.theater = !s.theater;
                     store::update_settings(|st| st.theater_mode = s.theater);
+                    true
+                }
+                "a" if ev.mods.shift => {
+                    s.player_mut().ab_mark_a();
+                    s.push_toast(t("Loop A set"));
+                    true
+                }
+                "a" => {
+                    let next = !s.player().audio_only;
+                    s.player_mut().set_audio_only(next);
+                    s.push_toast(if next { t("Audio only") } else { t("Video on") });
+                    true
+                }
+                "b" if ev.mods.shift => {
+                    s.player_mut().ab_mark_b();
+                    s.push_toast(t("Loop B set"));
+                    true
+                }
+                "x" if ev.mods.shift => {
+                    s.player_mut().ab_clear();
+                    s.push_toast(t("Loop cleared"));
                     true
                 }
                 "i" if ev.mods.shift => {
@@ -514,11 +837,11 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.push_toast(format!("{}: {}", t("Aspect ratio"), t(aspect::label(next))));
                     true
                 }
-                "," => {
+                "," if s.player().paused => {
                     s.player_mut().frame_step(false);
                     true
                 }
-                "." => {
+                "." if s.player().paused => {
                     s.player_mut().frame_step(true);
                     true
                 }
@@ -563,14 +886,20 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let vw = cx.window_width().max(720.0);
     let vh = cx.window_height().max(480.0);
 
-    if s.fullscreen {
+    if s.fullscreen || s.windowed_fullscreen {
         let mut fs = el()
             .key("fullscreen-root")
             .size(vw, vh)
             .fill(Color::BLACK)
             .child(crate::player::view::player_view(s, vw, vh, p, false));
+        if let Some(ctx) = &s.context_menu {
+            fs = fs.child(context_menu_overlay(s, ctx, vw, vh, p));
+        }
+        if let Some(modal) = &s.modal {
+            fs = fs.child(modal_overlay(s, modal, p));
+        }
         if !s.toasts.is_empty() {
-            fs = fs.child(toasts_overlay(s, vw, vh, p));
+            fs = fs.child(toasts_overlay(s, vw, vh, 0.0, p));
         }
         return fs;
     }
@@ -603,9 +932,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             Route::Watch { .. } => pages::watch::view(s, content_w, body_h, p),
             Route::Shorts(_) => pages::shorts::view(s, content_w, body_h, p),
             Route::Search(_) => pages::search::view(s, content_w, body_h, p),
-            Route::Subscriptions | Route::Channels => pages::subscriptions::view(s, content_w, body_h, p),
+            Route::Subscriptions | Route::Channels => {
+                pages::subscriptions::view(s, content_w, body_h, p)
+            }
             Route::Channel(_) => pages::channel::view(s, content_w, body_h, p),
-            Route::Playlist(_) | Route::LocalPlaylist(_) => pages::playlist::view(s, content_w, body_h, p),
+            Route::Playlist(_) | Route::LocalPlaylist(_) => {
+                pages::playlist::view(s, content_w, body_h, p)
+            }
             Route::History | Route::Library => pages::library::view(s, content_w, body_h, p),
             Route::Downloads => pages::downloads::view(s, content_w, body_h, p),
             Route::Settings => pages::settings::view(s, content_w, body_h, p),
@@ -614,7 +947,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let mut body = row().key("app-body").size(vw, body_h);
     if sidebar_w > 0.0 {
-        body = body.child(sidebar_view(s, sidebar_w, body_h, sidebar_w <= RAIL_W + 1.0, p));
+        body = body.child(sidebar_view(
+            s,
+            sidebar_w,
+            body_h,
+            sidebar_w <= RAIL_W + 1.0,
+            p,
+        ));
     }
     body = body.child(
         el().key("page-host")
@@ -642,14 +981,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         root = root.child(search_suggestions_overlay(s, vw, p));
     }
 
-    if s.drawer_open {
+    if s.drawer_open && (is_watch || vw < NO_SIDEBAR_BELOW) {
         root = root.child(
             el().key("drawer-scrim")
                 .absolute(0.0, TOP_BAR_H)
                 .size(vw, (vh - TOP_BAR_H).max(0.0))
                 .fill(Color::BLACK.alpha(0.5))
                 .on_press(|s: &mut AppState| s.drawer_open = false)
-                .child(sidebar_view(s, SIDEBAR_W, (vh - TOP_BAR_H).max(0.0), false, p)),
+                .child(
+                    sidebar_view(s, SIDEBAR_W, (vh - TOP_BAR_H).max(0.0), false, p)
+                        .on_press(|_: &mut AppState| {}),
+                ),
         );
     }
 
@@ -666,10 +1008,37 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
 
     if !s.toasts.is_empty() {
-        root = root.child(toasts_overlay(s, vw, vh, p));
+        root = root.child(toasts_overlay(s, vw, vh, music_bar_h, p));
     }
 
     root
+}
+
+fn nav_arrow_btn(
+    key: &str,
+    ic: &str,
+    label: &str,
+    enabled: bool,
+    p: Pal,
+    on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> El {
+    let fg = if enabled { p.text } else { p.text3 };
+    let mut b = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .size(36.0, 36.0)
+        .radius(18.0)
+        .center()
+        .child(icon(ic, 18.0, fg));
+    if enabled {
+        b = b
+            .cursor(Cursor::Pointer)
+            .hover(p.hover)
+            .press(p.pressed)
+            .on_press(on_press);
+    }
+    b
 }
 
 fn top_bar(s: &AppState, vw: f32, p: Pal) -> El {
@@ -677,6 +1046,8 @@ fn top_bar(s: &AppState, vw: f32, p: Pal) -> El {
     let search_w = (vw * 0.42).clamp(240.0, 560.0);
     let (dl_active, _) = downloads::summary();
     let incog = crate::incognito::active();
+    let can_back = s.tab().history.can_back();
+    let can_fwd = s.tab().history.can_forward();
 
     let left = row()
         .gap(4.0)
@@ -687,7 +1058,7 @@ fn top_bar(s: &AppState, vw: f32, p: Pal) -> El {
             t("Menu"),
             p,
             move |s: &mut AppState, _| {
-                if is_watch || s.viewport.0 < NO_SIDEBAR_BELOW {
+                if is_watch || vw < NO_SIDEBAR_BELOW {
                     s.drawer_open = !s.drawer_open;
                 } else {
                     s.sidebar_open = !s.sidebar_open;
@@ -695,17 +1066,19 @@ fn top_bar(s: &AppState, vw: f32, p: Pal) -> El {
                 }
             },
         ))
-        .child(widgets::icon_btn(
+        .child(nav_arrow_btn(
             "tb-back",
             "arrow-left",
             t("Back"),
+            can_back,
             p,
             |s: &mut AppState, tx: &mut Tx| s.go_back(tx),
         ))
-        .child(widgets::icon_btn(
+        .child(nav_arrow_btn(
             "tb-fwd",
             "arrow-right",
             t("Forward"),
+            can_fwd,
             p,
             |s: &mut AppState, tx: &mut Tx| s.go_forward(tx),
         ));
@@ -729,16 +1102,22 @@ fn top_bar(s: &AppState, vw: f32, p: Pal) -> El {
                 .placeholder(t("Search YouTube or paste a link…"), p.text3)
                 .single_line()
                 .on_edit(|s: &mut AppState| &mut s.search_edit)
+                .on_focus_change(|s: &mut AppState, focused, _| {
+                    s.search_focused = focused;
+                    if focused {
+                        s.fetch_search_suggestions();
+                    } else {
+                        s.search_selected = None;
+                    }
+                })
                 .on_input_change(|s: &mut AppState, _| {
                     s.search_focused = true;
                     s.fetch_search_suggestions();
                 })
                 .on_submit(|s: &mut AppState, tx: &mut Tx| {
-                    let q = s.search_edit.text.trim().to_string();
-                    s.search_focused = false;
-                    if !q.is_empty() {
-                        s.navigate(Route::Search(q), tx);
-                    }
+                    let q = s.search_edit.text.clone();
+                    s.submit_search(q, tx);
+                    tx.blur();
                 }),
         )
         .child(widgets::icon_btn(
@@ -747,11 +1126,9 @@ fn top_bar(s: &AppState, vw: f32, p: Pal) -> El {
             t("Search"),
             p,
             |s: &mut AppState, tx: &mut Tx| {
-                let q = s.search_edit.text.trim().to_string();
-                s.search_focused = false;
-                if !q.is_empty() {
-                    s.navigate(Route::Search(q), tx);
-                }
+                let q = s.search_edit.text.clone();
+                s.submit_search(q, tx);
+                tx.blur();
             },
         ));
 
@@ -773,11 +1150,16 @@ fn top_bar(s: &AppState, vw: f32, p: Pal) -> El {
                 .radius(18.0)
                 .center()
                 .cursor(Cursor::Pointer)
-                .fill(if incog { p.accent.alpha(0.22) } else { Color::TRANSPARENT })
+                .fill(if incog {
+                    p.accent.alpha(0.22)
+                } else {
+                    Color::TRANSPARENT
+                })
                 .hover(p.hover)
                 .on_press(|s: &mut AppState| {
                     let next = !crate::incognito::active();
                     crate::incognito::set(next);
+                    s.after_account_change();
                     s.push_toast(if next {
                         t("Incognito on")
                     } else {
@@ -822,6 +1204,7 @@ fn top_bar(s: &AppState, vw: f32, p: Pal) -> El {
 }
 
 fn tab_bar(s: &AppState, vw: f32, p: Pal) -> El {
+    let can_close = s.tabs.len() > 1;
     let mut strip = row()
         .key("tab-bar")
         .w(vw)
@@ -830,41 +1213,44 @@ fn tab_bar(s: &AppState, vw: f32, p: Pal) -> El {
         .gap(6.0)
         .center_y()
         .fill(p.surface)
-        .border(1.0, p.border);
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .scroll_x()
+        .scroll_x_wheel(true);
 
     for (i, tab) in s.tabs.iter().enumerate() {
         let active = i == s.active_tab;
-        strip = strip.child(
-            row()
-                .key(format!("tab-{}", tab.id))
-                .h(28.0)
-                .max_w(220.0)
-                .px(10.0)
-                .gap(8.0)
-                .center_y()
-                .radius(8.0)
-                .fill(if active { p.bg } else { Color::TRANSPARENT })
-                .hover(if active { p.bg } else { p.hover })
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut AppState| s.switch_tab(i))
-                .on_middle_press(move |s: &mut AppState| s.close_tab(i))
-                .child(
-                    text(tab.title.as_str())
-                        .font(p.small())
-                        .color(if active { p.text } else { p.text2 })
-                        .truncate()
-                        .shrink(),
-                )
-                .child(
-                    el().key(format!("tab-x-{}", tab.id))
-                        .size(18.0, 18.0)
-                        .radius(9.0)
-                        .center()
-                        .hover(p.hover)
-                        .on_press(move |s: &mut AppState| s.close_tab(i))
-                        .child(icon("x", 12.0, p.text2)),
-                ),
-        );
+        let mut item = row()
+            .key(format!("tab-{}", tab.id))
+            .h(28.0)
+            .max_w(220.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(8.0)
+            .fill(if active { p.bg } else { Color::TRANSPARENT })
+            .hover(if active { p.bg } else { p.hover })
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut AppState| s.switch_tab(i))
+            .on_middle_press(move |s: &mut AppState| s.close_tab(i))
+            .child(
+                text(tab.title.as_str())
+                    .font(p.small())
+                    .color(if active { p.text } else { p.text2 })
+                    .truncate()
+                    .shrink(),
+            );
+        if can_close {
+            item = item.child(
+                el().key(format!("tab-x-{}", tab.id))
+                    .size(18.0, 18.0)
+                    .radius(9.0)
+                    .center()
+                    .hover(p.hover)
+                    .on_press(move |s: &mut AppState| s.close_tab(i))
+                    .child(icon("x", 12.0, p.text2)),
+            );
+        }
+        strip = strip.child(item);
     }
 
     strip.child(
@@ -890,9 +1276,17 @@ fn sidebar_view(s: &AppState, width: f32, height: f32, rail: bool, p: Pal) -> El
         .fill(p.bg)
         .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
         .scroll(ScrollSpec::default())
-        .child(nav_item("nav-home", "home", t("Home"), route == Route::Home, rail, p, |s, tx| {
-            s.navigate(Route::Home, tx);
-        }));
+        .child(nav_item(
+            "nav-home",
+            "home",
+            t("Home"),
+            route == Route::Home,
+            rail,
+            p,
+            |s, tx| {
+                s.navigate(Route::Home, tx);
+            },
+        ));
 
     if !settings.hide_shorts {
         list = list.child(nav_item(
@@ -1000,8 +1394,7 @@ fn sidebar_view(s: &AppState, width: f32, height: f32, rail: bool, p: Pal) -> El
                 ));
         }
 
-        let subs = store::subscriptions();
-        if !subs.is_empty() {
+        if !s.cached_subs.is_empty() && !crate::incognito::active() {
             list = list
                 .child(el().h(1.0).w_full().my(6.0).fill(p.border))
                 .child(
@@ -1009,7 +1402,7 @@ fn sidebar_view(s: &AppState, width: f32, height: f32, rail: bool, p: Pal) -> El
                         .py(4.0)
                         .child(text(t("Channels")).font(p.caption()).color(p.text2)),
                 );
-            for sub in subs.into_iter().take(18) {
+            for sub in s.cached_subs.iter().take(18) {
                 let cid = sub.channel_id.clone();
                 let active = route == Route::Channel(cid.clone());
                 list = list.child(nav_item(
@@ -1087,6 +1480,7 @@ fn search_suggestions_overlay(s: &AppState, vw: f32, p: Pal) -> El {
         .shadow(8.0, 24.0, Color::BLACK.alpha(0.35));
     for (i, item) in s.search_suggestions.iter().take(8).enumerate() {
         let q = item.clone();
+        let selected = s.search_selected == Some(i);
         box_col = box_col.child(
             row()
                 .key(format!("sugg-{i}"))
@@ -1096,12 +1490,13 @@ fn search_suggestions_overlay(s: &AppState, vw: f32, p: Pal) -> El {
                 .gap(10.0)
                 .center_y()
                 .radius(8.0)
+                .fill(if selected { p.hover } else { Color::TRANSPARENT })
                 .hover(p.hover)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.search_edit = rune::TextEdit::new(&q);
-                    s.search_focused = false;
-                    s.navigate(Route::Search(q.clone()), tx);
+                    s.submit_search(q.clone(), tx);
+                    tx.blur();
                 })
                 .child(icon("search", 15.0, p.text2))
                 .child(text(item.as_str()).font(p.body()).color(p.text).truncate()),
@@ -1111,93 +1506,201 @@ fn search_suggestions_overlay(s: &AppState, vw: f32, p: Pal) -> El {
 }
 
 fn context_menu_overlay(s: &AppState, ctx: &ContextMenu, vw: f32, vh: f32, p: Pal) -> El {
-    let mw = 230.0;
+    let mw = 240.0;
+    let mut rows: Vec<El> = Vec::new();
+    let on_history = s.tab().route() == Route::History;
+
+    if ctx.for_player {
+        let looped = s.player().loop_video;
+        rows.push(ctx_row(
+            "ctx-loop",
+            if looped {
+                t("Disable loop")
+            } else {
+                t("Loop video")
+            },
+            p,
+            |s, _| {
+                let next = !s.player().loop_video;
+                s.player_mut().set_loop(next);
+                s.context_menu = None;
+            },
+        ));
+        rows.push(ctx_row(
+            "ctx-prev-frame",
+            t("Previous frame"),
+            p,
+            |s, _| {
+                s.player_mut().frame_step(false);
+                s.context_menu = None;
+            },
+        ));
+        rows.push(ctx_row("ctx-next-frame", t("Next frame"), p, |s, _| {
+            s.player_mut().frame_step(true);
+            s.context_menu = None;
+        }));
+        rows.push(ctx_row("ctx-shot", t("Screenshot"), p, |s, _| {
+            s.player_mut().screenshot();
+            s.context_menu = None;
+        }));
+        rows.push(ctx_row(
+            "ctx-stats",
+            t("Stats for nerds"),
+            p,
+            |s, _| {
+                s.player_mut().show_stats = !s.player().show_stats;
+                s.context_menu = None;
+            },
+        ));
+    }
+
+    if let Some(video) = ctx.video.clone() {
+        let v_tab = video.clone();
+        let v_q = video.clone();
+        let v_wl = video.clone();
+        let v_save = video.clone();
+        let v_dl = video.clone();
+        let v_ext = video.clone();
+        let v_yt = video.clone();
+        let v_copy = video.clone();
+        let v_title = video.clone();
+        let v_block = video.clone();
+        let v_rm_hist = video.clone();
+
+        rows.push(ctx_row("ctx-tab", t("Open in new tab"), p, move |s, _| {
+            s.open_tab(video_route(&v_tab), false);
+            s.context_menu = None;
+        }));
+        rows.push(ctx_row("ctx-queue", t("Add to queue"), p, move |s, _| {
+            s.player_mut().enqueue(v_q.clone());
+            s.push_toast(t("Added to queue"));
+            s.context_menu = None;
+        }));
+        rows.push(ctx_row(
+            "ctx-wl",
+            t("Save to Watch later"),
+            p,
+            move |s, _| {
+                if crate::incognito::active() {
+                    s.push_toast(t("Playlists are paused in Incognito"));
+                } else {
+                    if let Some(wl) = s.cached_playlists.iter().find(|pl| pl.name == "Watch Later") {
+                        store::playlist_add(wl.id, &v_wl);
+                    }
+                    if auth::signed_in() {
+                        let id = v_wl.id.clone();
+                        std::thread::spawn(move || {
+                            let _ = auth::add_to_playlist("WL", &id);
+                        });
+                    }
+                    s.push_toast(t("Saved to Watch later"));
+                }
+                s.context_menu = None;
+            },
+        ));
+        rows.push(ctx_row(
+            "ctx-save",
+            t("Save to playlist"),
+            p,
+            move |s, _| {
+                s.open_save_to_playlist(v_save.clone());
+                s.context_menu = None;
+            },
+        ));
+        rows.push(ctx_row("ctx-dl", t("Download"), p, move |s, _| {
+            s.modal = Some(Modal::Download(v_dl.clone()));
+            s.context_menu = None;
+        }));
+        rows.push(ctx_row(
+            "ctx-ext",
+            t("Open in external player"),
+            p,
+            move |s, _| {
+                downloads::open_external(&v_ext.id);
+                s.context_menu = None;
+            },
+        ));
+        rows.push(ctx_row(
+            "ctx-yt",
+            t("Open on YouTube"),
+            p,
+            move |s, _| {
+                super::open_web(&format!("https://www.youtube.com/watch?v={}", v_yt.id));
+                s.context_menu = None;
+            },
+        ));
+        rows.push(ctx_row("ctx-copy", t("Copy link"), p, move |s, tx| {
+            tx.copy(format!("https://www.youtube.com/watch?v={}", v_copy.id));
+            s.push_toast(t("Link copied"));
+            s.context_menu = None;
+        }));
+        rows.push(ctx_row(
+            "ctx-copy-title",
+            t("Copy title"),
+            p,
+            move |s, tx| {
+                tx.copy(v_title.title.clone());
+                s.push_toast(t("Title copied"));
+                s.context_menu = None;
+            },
+        ));
+        if let Some(cid) = v_block.channel_id.clone().filter(|c| !c.is_empty()) {
+            let cname = v_block.channel_name.clone();
+            rows.push(ctx_row(
+                "ctx-block-ch",
+                t("Don't recommend channel"),
+                p,
+                move |s, _| {
+                    let cid_c = cid.clone();
+                    let cname_c = cname.clone();
+                    store::update_settings(|st| {
+                        if !st.blocked_channels.iter().any(|(id, _)| id.eq_ignore_ascii_case(&cid_c)) {
+                            let label = if cname_c.is_empty() { cid_c.clone() } else { cname_c.clone() };
+                            st.blocked_channels.push((cid_c.clone(), label));
+                        }
+                    });
+                    s.tab_mut().home.items = super::state::filter_items(std::mem::take(
+                        &mut s.tab_mut().home.items,
+                    ));
+                    s.push_toast(t("Channel hidden"));
+                    s.context_menu = None;
+                },
+            ));
+        }
+        if on_history {
+            rows.push(ctx_row(
+                "ctx-rm-hist",
+                t("Remove from history"),
+                p,
+                move |s, _| {
+                    store::history_remove(&v_rm_hist.id);
+                    s.refresh_store_caches();
+                    s.push_toast(t("Removed from history"));
+                    s.context_menu = None;
+                },
+            ));
+        }
+    }
+
+    let est_h = (rows.len() as f32 * 34.0 + 16.0).min((vh - 16.0).max(80.0));
     let mx = ctx.x.clamp(8.0, (vw - mw - 12.0).max(8.0));
-    let my = ctx.y.clamp(8.0, (vh - 280.0).max(8.0));
+    let my = ctx.y.clamp(8.0, (vh - est_h - 8.0).max(8.0));
     let mut items = col()
         .key("ctx-menu")
         .absolute(mx, my)
         .w(mw)
+        .max_h((vh - 16.0).max(80.0))
         .padding(6.0)
         .gap(2.0)
         .radius(10.0)
         .fill(p.surface.alpha(0.96))
         .backdrop_blur(BackdropBlur::new(16.0))
         .border(1.0, p.border)
-        .shadow(8.0, 24.0, Color::BLACK.alpha(0.45));
-
-    if ctx.for_player {
-        let looped = s.player().loop_video;
-        items = items
-            .child(ctx_row(
-                "ctx-loop",
-                if looped { t("Disable loop") } else { t("Loop video") },
-                p,
-                |s, _| {
-                    let next = !s.player().loop_video;
-                    s.player_mut().set_loop(next);
-                    s.context_menu = None;
-                },
-            ))
-            .child(ctx_row("ctx-prev-frame", t("Previous frame"), p, |s, _| {
-                s.player_mut().frame_step(false);
-                s.context_menu = None;
-            }))
-            .child(ctx_row("ctx-next-frame", t("Next frame"), p, |s, _| {
-                s.player_mut().frame_step(true);
-                s.context_menu = None;
-            }))
-            .child(ctx_row("ctx-shot", t("Screenshot"), p, |s, _| {
-                s.player_mut().screenshot();
-                s.context_menu = None;
-            }))
-            .child(ctx_row("ctx-stats", t("Stats for nerds"), p, |s, _| {
-                s.player_mut().show_stats = !s.player().show_stats;
-                s.context_menu = None;
-            }));
-    }
-
-    if let Some(video) = ctx.video.clone() {
-        let v_tab = video.clone();
-        let v_q = video.clone();
-        let v_save = video.clone();
-        let v_dl = video.clone();
-        let v_ext = video.clone();
-        let v_copy = video.clone();
-        items = items
-            .child(ctx_row("ctx-tab", t("Open in new tab"), p, move |s, _| {
-                s.open_tab(
-                    Route::Watch {
-                        id: v_tab.id.clone(),
-                        playlist: None,
-                        start: None,
-                    },
-                    false,
-                );
-                s.context_menu = None;
-            }))
-            .child(ctx_row("ctx-queue", t("Add to queue"), p, move |s, _| {
-                s.player_mut().enqueue(v_q.clone());
-                s.push_toast(t("Added to queue"));
-                s.context_menu = None;
-            }))
-            .child(ctx_row("ctx-save", t("Save to playlist"), p, move |s, _| {
-                s.modal = Some(Modal::SaveToPlaylist(v_save.clone()));
-                s.context_menu = None;
-            }))
-            .child(ctx_row("ctx-dl", t("Download"), p, move |s, _| {
-                s.modal = Some(Modal::Download(v_dl.clone()));
-                s.context_menu = None;
-            }))
-            .child(ctx_row("ctx-ext", t("Open in external player"), p, move |s, _| {
-                downloads::open_external(&v_ext.id);
-                s.context_menu = None;
-            }))
-            .child(ctx_row("ctx-copy", t("Copy link"), p, move |s, tx| {
-                tx.copy(format!("https://www.youtube.com/watch?v={}", v_copy.id));
-                s.push_toast(t("Link copied"));
-                s.context_menu = None;
-            }));
+        .shadow(8.0, 24.0, Color::BLACK.alpha(0.45))
+        .scroll(ScrollSpec::default())
+        .on_press(|_: &mut AppState| {});
+    for r in rows {
+        items = items.child(r);
     }
 
     el().key("ctx-backdrop")
@@ -1228,9 +1731,14 @@ fn ctx_row(
 
 fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
     match modal {
-        Modal::Transcript(video, tracks) => transcript_menu::modal_view(video, tracks, p),
+        Modal::Transcript(video, choices) => transcript_menu::modal_view(s, video, choices, p),
         Modal::Download(video) => {
-            let mut body = col().w_full().gap(6.0);
+            let mut body = col()
+                .key("dl-fmt-list")
+                .w_full()
+                .max_h(420.0)
+                .gap(6.0)
+                .scroll(ScrollSpec::default());
             for (fmt, label, _) in downloads::FORMATS {
                 let v = video.clone();
                 let f = (*fmt).to_string();
@@ -1247,7 +1755,28 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                         .cursor(Cursor::Pointer)
                         .on_press(move |s: &mut AppState| {
                             downloads::start(v.clone(), Some(f.clone()));
-                            s.modal = None;
+                            s.close_modal();
+                        })
+                        .child(text(t(label)).font(p.body()).color(p.text)),
+                );
+            }
+            for (fmt, label) in downloads::TRANSCRIPTS {
+                let v = video.clone();
+                let f = (*fmt).to_string();
+                body = body.child(
+                    row()
+                        .key(format!("dl-tr-{fmt}"))
+                        .w_full()
+                        .h(36.0)
+                        .px(12.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(p.surface2)
+                        .hover(p.hover)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut AppState| {
+                            s.close_modal();
+                            transcript_menu::open_for_video(s, v.clone(), Some(f.clone()));
                         })
                         .child(text(t(label)).font(p.body()).color(p.text)),
                 );
@@ -1255,12 +1784,27 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
             dialog_shell("dl-dialog", t("Download"), body, p)
         }
         Modal::SaveToPlaylist(video) => {
-            let mut body = col().w_full().gap(6.0);
-            for pl in store::playlists() {
+            if crate::incognito::active() {
+                let body = text(t("Playlists are paused in Incognito"))
+                    .font(p.body())
+                    .color(p.text2)
+                    .wrap();
+                return dialog_shell("save-pl-dialog", t("Save to playlist"), body, p);
+            }
+            let mut list = col()
+                .key("save-pl-list")
+                .w_full()
+                .max_h(320.0)
+                .gap(6.0)
+                .scroll(ScrollSpec::default());
+            for pl in &s.cached_playlists {
                 let v = video.clone();
                 let pid = pl.id;
-                let has = store::playlist_contains(pid, &video.id);
-                body = body.child(
+                let has = s
+                    .cached_playlist_items
+                    .get(&pid)
+                    .is_some_and(|set| set.contains(&video.id));
+                list = list.child(
                     row()
                         .key(format!("sp-{pid}"))
                         .w_full()
@@ -1280,8 +1824,9 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                                 store::playlist_add(pid, &v);
                                 s.push_toast(t("Saved to playlist"));
                             }
+                            s.refresh_store_caches();
                         })
-                        .child(text(pl.name).font(p.body()).color(p.text))
+                        .child(text(pl.name.as_str()).font(p.body()).color(p.text).truncate())
                         .child(icon(
                             if has { "square-check" } else { "square" },
                             18.0,
@@ -1289,11 +1834,76 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                         )),
                 );
             }
-            body = body.child(
+            if auth::signed_in() && !s.save_remote_playlists.is_empty() {
+                list = list
+                    .child(el().h(1.0).w_full().my(4.0).fill(p.border))
+                    .child(text(t("YouTube playlists")).font(p.caption()).color(p.text2));
+                for rpl in &s.save_remote_playlists {
+                    let rpl_id = rpl.id.clone();
+                    let vid = video.id.clone();
+                    let has = s.save_remote_contains.get(&rpl_id).copied().unwrap_or(false);
+                    list = list.child(
+                        row()
+                            .key(format!("spr-{rpl_id}"))
+                            .w_full()
+                            .h(36.0)
+                            .px(12.0)
+                            .center_y()
+                            .justify_between()
+                            .radius(8.0)
+                            .fill(p.surface2)
+                            .hover(p.hover)
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut AppState| {
+                                let target = !s
+                                    .save_remote_contains
+                                    .get(&rpl_id)
+                                    .copied()
+                                    .unwrap_or(false);
+                                s.save_remote_contains.insert(rpl_id.clone(), target);
+                                let pid_bg = rpl_id.clone();
+                                let vid_bg = vid.clone();
+                                std::thread::spawn(move || {
+                                    let Some(session) = auth::session_identity() else {
+                                        return;
+                                    };
+                                    let res = auth::set_account_playlist_saved(
+                                        &session, &pid_bg, &vid_bg, target,
+                                    );
+                                    dispatch(move |state, _| match res {
+                                        Ok(()) => state.push_toast(if target {
+                                            t("Saved to playlist")
+                                        } else {
+                                            t("Removed from playlist")
+                                        }),
+                                        Err(_) => {
+                                            state.save_remote_contains.insert(pid_bg, !target);
+                                            state.push_toast(t("Could not update playlist"));
+                                        }
+                                    });
+                                });
+                            })
+                            .child(
+                                text(rpl.title.as_str())
+                                    .font(p.body())
+                                    .color(p.text)
+                                    .truncate(),
+                            )
+                            .child(icon(
+                                if has { "square-check" } else { "square" },
+                                18.0,
+                                if has { p.accent } else { p.text2 },
+                            )),
+                    );
+                }
+            }
+            let v_new1 = video.clone();
+            let v_new2 = video.clone();
+            let body = col().w_full().gap(8.0).child(list).child(
                 row()
                     .w_full()
                     .gap(8.0)
-                    .pt(8.0)
+                    .pt(4.0)
                     .child(
                         text_input(&s.new_playlist_edit, p.body())
                             .key("new-pl-input")
@@ -1301,17 +1911,30 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                             .grow(1.0)
                             .single_line()
                             .placeholder(t("New playlist name"), p.text3)
-                            .on_edit(|s: &mut AppState| &mut s.new_playlist_edit),
+                            .on_edit(|s: &mut AppState| &mut s.new_playlist_edit)
+                            .on_submit(move |s: &mut AppState, _| {
+                                let name = s.new_playlist_edit.text.trim().to_string();
+                                if !name.is_empty() {
+                                    let pid = store::playlist_create(&name);
+                                    store::playlist_add(pid, &v_new1);
+                                    s.new_playlist_edit = rune::TextEdit::new("");
+                                    s.refresh_store_caches();
+                                    s.push_toast(t("Saved to playlist"));
+                                }
+                            }),
                     )
                     .child(widgets::accent_btn(
                         "create-pl-btn",
                         t("Create"),
                         p,
-                        |s: &mut AppState, _| {
+                        move |s: &mut AppState, _| {
                             let name = s.new_playlist_edit.text.trim().to_string();
                             if !name.is_empty() {
-                                let _ = store::playlist_create(&name);
+                                let pid = store::playlist_create(&name);
+                                store::playlist_add(pid, &v_new2);
                                 s.new_playlist_edit = rune::TextEdit::new("");
+                                s.refresh_store_caches();
+                                s.push_toast(t("Saved to playlist"));
                             }
                         },
                     )),
@@ -1329,7 +1952,16 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                         .w_full()
                         .single_line()
                         .placeholder(t("Playlist name"), p.text3)
-                        .on_edit(|s: &mut AppState| &mut s.new_playlist_edit),
+                        .on_edit(|s: &mut AppState| &mut s.new_playlist_edit)
+                        .on_submit(|s: &mut AppState, _| {
+                            let name = s.new_playlist_edit.text.trim().to_string();
+                            if !name.is_empty() {
+                                let _ = store::playlist_create(&name);
+                                s.new_playlist_edit = rune::TextEdit::new("");
+                                s.refresh_store_caches();
+                                s.close_modal();
+                            }
+                        }),
                 )
                 .child(row().w_full().justify_end().child(widgets::accent_btn(
                     "create-pl-ok",
@@ -1340,7 +1972,8 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                         if !name.is_empty() {
                             let _ = store::playlist_create(&name);
                             s.new_playlist_edit = rune::TextEdit::new("");
-                            s.modal = None;
+                            s.refresh_store_caches();
+                            s.close_modal();
                         }
                     },
                 )));
@@ -1355,27 +1988,32 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                 .w_full()
                 .gap(10.0)
                 .child(text(title.as_str()).font(p.body_bold()).color(p.text).wrap())
-                .child(row().gap(8.0).child(widgets::accent_btn(
-                    "share-copy",
-                    t("Copy link"),
-                    p,
-                    move |s: &mut AppState, tx: &mut Tx| {
-                        tx.copy(b2.clone());
-                        s.push_toast(t("Link copied"));
-                        s.modal = None;
-                    },
-                )).child(widgets::pill_btn(
-                    "share-copy-t",
-                    t("Copy at current time"),
-                    None,
-                    false,
-                    p,
-                    move |s: &mut AppState, tx: &mut Tx| {
-                        tx.copy(wt2.clone());
-                        s.push_toast(t("Link copied"));
-                        s.modal = None;
-                    },
-                )));
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(widgets::accent_btn(
+                            "share-copy",
+                            t("Copy link"),
+                            p,
+                            move |s: &mut AppState, tx: &mut Tx| {
+                                tx.copy(b2.clone());
+                                s.push_toast(t("Link copied"));
+                                s.close_modal();
+                            },
+                        ))
+                        .child(widgets::pill_btn(
+                            "share-copy-t",
+                            t("Copy at current time"),
+                            None,
+                            false,
+                            p,
+                            move |s: &mut AppState, tx: &mut Tx| {
+                                tx.copy(wt2.clone());
+                                s.push_toast(t("Link copied"));
+                                s.close_modal();
+                            },
+                        )),
+                );
             dialog_shell("share-dialog", t("Share"), body, p)
         }
         Modal::Update => {
@@ -1384,26 +2022,50 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                     .w_full()
                     .gap(10.0)
                     .child(text(rel.name).font(p.title()).color(p.text))
-                    .child(text(rel.notes).font(p.small()).color(p.text2).wrap())
+                    .child(
+                        col()
+                            .key("upd-notes")
+                            .w_full()
+                            .max_h(320.0)
+                            .scroll(ScrollSpec::default())
+                            .child(text(rel.notes).font(p.small()).color(p.text2).wrap()),
+                    )
                     .child(
                         row()
                             .gap(8.0)
-                            .child(widgets::accent_btn("upd-open", t("Open release page"), p, |s, _| {
-                                crate::updater::open_release();
-                                s.modal = None;
-                            }))
-                            .child(widgets::pill_btn("upd-skip", t("Skip this version"), None, false, p, |s, _| {
-                                crate::updater::skip();
-                                s.modal = None;
-                            })),
+                            .child(widgets::accent_btn(
+                                "upd-open",
+                                t("Open release page"),
+                                p,
+                                |s, _| {
+                                    crate::updater::open_release();
+                                    s.close_modal();
+                                },
+                            ))
+                            .child(widgets::pill_btn(
+                                "upd-skip",
+                                t("Skip this version"),
+                                None,
+                                false,
+                                p,
+                                |s, _| {
+                                    crate::updater::skip();
+                                    s.close_modal();
+                                },
+                            )),
                     ),
-                _ => col().child(text(t("Stream Tube is up to date.")).font(p.body()).color(p.text2)),
+                _ => col().child(
+                    text(t("Stream Tube is up to date."))
+                        .font(p.body())
+                        .color(p.text2),
+                ),
             };
             dialog_shell("update-dialog", t("Update available"), body, p)
         }
         Modal::AuthDevice(dc) => {
             let code = dc.user_code.clone();
             let url = dc.sign_in_url().to_string();
+            let manual_url = auth::DeviceCode::manual_url().to_string();
             let body = col()
                 .w_full()
                 .gap(12.0)
@@ -1421,16 +2083,29 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                         .fill(p.surface2)
                         .child(text(code.as_str()).font(p.font(24.0, 700.0)).color(p.accent)),
                 )
+                .child(text(manual_url).font(p.caption()).color(p.text2).truncate())
                 .child(
                     row()
                         .gap(8.0)
-                        .child(widgets::accent_btn("auth-open", t("Open browser"), p, move |_, _| {
-                            crate::ui::open_web(&url);
-                        }))
-                        .child(widgets::pill_btn("auth-copy", t("Copy code"), None, false, p, move |s, tx| {
-                            tx.copy(code.clone());
-                            s.push_toast(t("Code copied"));
-                        })),
+                        .child(widgets::accent_btn(
+                            "auth-open",
+                            t("Open browser"),
+                            p,
+                            move |_, _| {
+                                crate::ui::open_web(&url);
+                            },
+                        ))
+                        .child(widgets::pill_btn(
+                            "auth-copy",
+                            t("Copy code"),
+                            None,
+                            false,
+                            p,
+                            move |s, tx| {
+                                tx.copy(code.clone());
+                                s.push_toast(t("Code copied"));
+                            },
+                        )),
                 );
             dialog_shell("auth-dialog", t("Sign in with Google"), body, p)
         }
@@ -1438,18 +2113,60 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
             let body = col()
                 .w_full()
                 .gap(12.0)
-                .child(text(t("Clear all local watch history?")).font(p.body()).color(p.text2))
+                .child(
+                    text(t("Clear all local watch history?"))
+                        .font(p.body())
+                        .color(p.text2),
+                )
+                .child(row().gap(8.0).justify_end().child(widgets::accent_btn(
+                    "clr-yes",
+                    t("Clear history"),
+                    p,
+                    |s, _| {
+                        store::history_clear();
+                        s.refresh_store_caches();
+                        s.push_toast(t("History cleared"));
+                        s.close_modal();
+                    },
+                )));
+            dialog_shell("clear-hist-dialog", t("Clear history"), body, p)
+        }
+        Modal::ConfirmDeletePlaylist { id, name } => {
+            let pid = *id;
+            let body = col()
+                .w_full()
+                .gap(12.0)
+                .child(
+                    text(crate::i18n::tf!("Delete playlist \"{0}\"?", name))
+                        .font(p.body())
+                        .color(p.text2)
+                        .wrap(),
+                )
                 .child(
                     row()
                         .gap(8.0)
                         .justify_end()
-                        .child(widgets::accent_btn("clr-yes", t("Clear history"), p, |s, _| {
-                            store::history_clear();
-                            s.push_toast(t("History cleared"));
-                            s.modal = None;
-                        })),
+                        .child(widgets::pill_btn(
+                            "del-pl-no",
+                            t("Cancel"),
+                            None,
+                            false,
+                            p,
+                            |s, _| s.close_modal(),
+                        ))
+                        .child(widgets::accent_btn(
+                            "del-pl-yes",
+                            t("Delete"),
+                            p,
+                            move |s, tx| {
+                                store::playlist_delete(pid);
+                                s.refresh_store_caches();
+                                s.close_modal();
+                                s.navigate(Route::Library, tx);
+                            },
+                        )),
                 );
-            dialog_shell("clear-hist-dialog", t("Clear history"), body, p)
+            dialog_shell("del-pl-dialog", t("Delete playlist"), body, p)
         }
         Modal::DownloadPrompt(prompt) => {
             let (title, msg, primary_label, v1, f1, v2, is_ytdlp) = match prompt {
@@ -1486,18 +2203,30 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                     row()
                         .gap(8.0)
                         .flex_wrap()
-                        .child(widgets::accent_btn("dl-tool-yes", &primary_label, p, move |s, _| {
-                            s.modal = None;
-                            if is_ytdlp {
-                                downloads::queue_for_ytdlp(v1.clone(), f1.clone());
-                            } else {
-                                downloads::queue_for_ffmpeg(v1.clone(), f1.clone());
-                            }
-                        }))
-                        .child(widgets::pill_btn("dl-tool-360", t("Download 360p"), None, false, p, move |s, _| {
-                            s.modal = None;
-                            downloads::start(v2.clone(), Some("single".into()));
-                        })),
+                        .child(widgets::accent_btn(
+                            "dl-tool-yes",
+                            &primary_label,
+                            p,
+                            move |s, _| {
+                                s.close_modal();
+                                if is_ytdlp {
+                                    downloads::queue_for_ytdlp(v1.clone(), f1.clone());
+                                } else {
+                                    downloads::queue_for_ffmpeg(v1.clone(), f1.clone());
+                                }
+                            },
+                        ))
+                        .child(widgets::pill_btn(
+                            "dl-tool-360",
+                            t("Download 360p"),
+                            None,
+                            false,
+                            p,
+                            move |s, _| {
+                                s.close_modal();
+                                downloads::start(v2.clone(), Some("single".into()));
+                            },
+                        )),
                 );
             dialog_shell("dl-tool-dialog", title, body, p)
         }
@@ -1511,7 +2240,7 @@ fn dialog_shell(key: &str, title: &str, body: El, p: Pal) -> El {
         .h_full()
         .center()
         .fill(Color::BLACK.alpha(0.56))
-        .on_press(|s: &mut AppState| s.modal = None)
+        .on_press(|s: &mut AppState| s.close_modal())
         .child(
             col()
                 .key(key)
@@ -1534,17 +2263,20 @@ fn dialog_shell(key: &str, title: &str, body: El, p: Pal) -> El {
                             "x",
                             t("Close"),
                             p,
-                            |s: &mut AppState, _| s.modal = None,
+                            |s: &mut AppState, _| s.close_modal(),
                         )),
                 )
                 .child(body),
         )
 }
 
-fn toasts_overlay(s: &AppState, vw: f32, vh: f32, p: Pal) -> El {
+fn toasts_overlay(s: &AppState, vw: f32, vh: f32, bottom_inset: f32, p: Pal) -> El {
     let mut stack = col()
         .key("toasts")
-        .absolute(20.0, (vh - 64.0 - (s.toasts.len() as f32 * 44.0)).max(64.0))
+        .absolute(
+            20.0,
+            (vh - bottom_inset - 64.0 - (s.toasts.len() as f32 * 44.0)).max(64.0),
+        )
         .max_w((vw - 40.0).min(420.0))
         .gap(8.0);
     for toast in &s.toasts {
@@ -1557,7 +2289,12 @@ fn toasts_overlay(s: &AppState, vw: f32, vh: f32, p: Pal) -> El {
                 .backdrop_blur(BackdropBlur::new(14.0))
                 .border(1.0, Color::WHITE.alpha(0.14))
                 .motion(motion::SNAPPY)
-                .child(text(toast.text.as_str()).font(p.small()).color(Color::WHITE).wrap()),
+                .child(
+                    text(toast.text.as_str())
+                        .font(p.small())
+                        .color(Color::WHITE)
+                        .wrap(),
+                ),
         );
     }
     stack
@@ -1581,13 +2318,18 @@ mod shortcut_tests {
 
     #[test]
     fn links_keep_time_and_playlist() {
-        let r = route_from_link("streamtube://open?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ%26t%3D1m30s%26list%3DPL123");
+        let r = route_from_link(
+            "streamtube://open?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ%26t%3D1m30s%26list%3DPL123",
+        );
         assert!(
             matches!(r, Some(Route::Watch { ref id, playlist: Some(ref l), start: Some(s) }) if id == "dQw4w9WgXcQ" && l == "PL123" && s == 90.0),
             "{r:?}"
         );
         let r = route_from_link("https://youtu.be/dQw4w9WgXcQ?t=42");
-        assert!(matches!(r, Some(Route::Watch { start: Some(s), playlist: None, .. }) if s == 42.0), "{r:?}");
+        assert!(
+            matches!(r, Some(Route::Watch { start: Some(s), playlist: None, .. }) if s == 42.0),
+            "{r:?}"
+        );
         assert_eq!(parse_link_time("1h2m3s"), Some(3723.0));
         assert_eq!(parse_link_time("abc"), None);
     }

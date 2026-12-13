@@ -1,10 +1,13 @@
-use super::cards::compact_video_row;
+use super::cards::compact_video_row_with_press;
 use super::image_cache::url_pixels;
 use super::state::AppState;
-use super::{Pal, Route, widgets};
+use super::{Pal, Route, icon, widgets};
 use crate::api::json::format_duration;
 use crate::i18n::t;
-use rune::{BackdropBlur, Cursor, Drag, El, Phase, ScrollSpec, SurfaceFit, Tx, col, el, row, text};
+use rune::{
+    BackdropBlur, Color, Cursor, Drag, El, Phase, ScrollSpec, SurfaceFit, Tx, col, el, row, text,
+};
+use std::time::{Duration, Instant};
 
 pub const MUSIC_BAR_H: f32 = 68.0;
 
@@ -19,20 +22,31 @@ pub fn bottom_bar(s: &AppState, width: f32, p: Pal) -> El {
     } else {
         0.0
     };
-    let mut art = el().size(44.0, 44.0).radius(6.0).clip_rounded(6.0).fill(p.surface2);
+    let paused_or_eof = pl.paused || pl.eof;
+    let mut art = el()
+        .size(44.0, 44.0)
+        .radius(6.0)
+        .clip_rounded(6.0)
+        .fill(p.surface2);
     if let Some(px) = url_pixels(&v.thumbnail) {
         art = art.pixels_fit(&px, SurfaceFit::Fill);
     }
 
     let vol_w = 80.0;
-    let vol_frac = if pl.muted { 0.0 } else { (pl.volume / 100.0).clamp(0.0, 1.0) as f32 };
+    let vol_frac = if pl.muted {
+        0.0
+    } else {
+        (pl.volume / 100.0).clamp(0.0, 1.0) as f32
+    };
     let vol_bar = el()
         .key("music-vol")
         .size(vol_w, 18.0)
         .cursor(Cursor::Pointer)
         .on_drag(move |s: &mut AppState, d: &mut Drag, _| {
-            if matches!(d.phase, Phase::Down | Phase::Move | Phase::Up) {
-                s.player_mut().set_volume(((d.x / vol_w).clamp(0.0, 1.0) * 100.0) as f64);
+            let v = ((d.x / vol_w).clamp(0.0, 1.0) * 100.0) as f64;
+            match d.phase {
+                Phase::Down | Phase::Move => s.player_mut().set_volume_live(v),
+                Phase::Up => s.player_mut().set_volume(v),
             }
         })
         .child(
@@ -54,7 +68,7 @@ pub fn bottom_bar(s: &AppState, width: f32, p: Pal) -> El {
         .h(MUSIC_BAR_H)
         .fill(p.surface.alpha(0.95))
         .backdrop_blur(BackdropBlur::new(16.0))
-        .border(1.0, p.border)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
         .on_wheel(|s: &mut AppState, w, _| {
             if w.dy.abs() > 0.1 {
                 let d = if w.dy < 0.0 { 5.0 } else { -5.0 };
@@ -66,16 +80,29 @@ pub fn bottom_bar(s: &AppState, width: f32, p: Pal) -> El {
         })
         .child(
             el().key("music-scrub")
-                .size(width, 4.0)
+                .size(width, 6.0)
                 .fill(p.border)
                 .cursor(Cursor::Pointer)
                 .on_drag(move |s: &mut AppState, d: &mut Drag, _| {
                     let dur = s.player().duration;
-                    if dur > 0.0 && matches!(d.phase, Phase::Down | Phase::Move | Phase::Up) {
-                        s.player_mut().seek_to(((d.x / width).clamp(0.0, 1.0) as f64) * dur);
+                    if dur <= 0.0 {
+                        return;
+                    }
+                    let target = ((d.x / width).clamp(0.0, 1.0) as f64) * dur;
+                    match d.phase {
+                        Phase::Down | Phase::Up => {
+                            s.last_scrub_seek = Instant::now();
+                            s.player_mut().seek_to_mode(target, true);
+                        }
+                        Phase::Move => {
+                            if s.last_scrub_seek.elapsed() >= Duration::from_millis(90) {
+                                s.last_scrub_seek = Instant::now();
+                                s.player_mut().seek_to_mode(target, false);
+                            }
+                        }
                     }
                 })
-                .child(el().size(width * frac, 4.0).fill(p.accent)),
+                .child(el().size(width * frac, 6.0).fill(p.accent)),
         )
         .child(
             row()
@@ -97,7 +124,11 @@ pub fn bottom_bar(s: &AppState, width: f32, p: Pal) -> El {
                         ))
                         .child(widgets::icon_btn(
                             "mb-play",
-                            if pl.paused { "play-fill" } else { "pause-fill" },
+                            if paused_or_eof {
+                                "play-fill"
+                            } else {
+                                "pause-fill"
+                            },
                             t("Play / Pause"),
                             p,
                             |s: &mut AppState, _| s.player_mut().toggle_pause(),
@@ -132,8 +163,18 @@ pub fn bottom_bar(s: &AppState, width: f32, p: Pal) -> El {
                             col()
                                 .max_w(320.0)
                                 .gap(2.0)
-                                .child(text(v.title.as_str()).font(p.body_bold()).color(p.text).truncate())
-                                .child(text(v.channel_name.as_str()).font(p.small()).color(p.text2).truncate()),
+                                .child(
+                                    text(v.title.as_str())
+                                        .font(p.body_bold())
+                                        .color(p.text)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(v.channel_name.as_str())
+                                        .font(p.small())
+                                        .color(p.text2)
+                                        .truncate(),
+                                ),
                         ),
                 )
                 .child(
@@ -156,6 +197,9 @@ pub fn bottom_bar(s: &AppState, width: f32, p: Pal) -> El {
                             |s: &mut AppState, _| {
                                 s.music_mode = false;
                                 s.music_now_playing = false;
+                                if !matches!(s.tab().route(), Route::Watch { .. }) && !s.pip_open {
+                                    s.player_mut().stop();
+                                }
                             },
                         )),
                 ),
@@ -165,9 +209,16 @@ pub fn bottom_bar(s: &AppState, width: f32, p: Pal) -> El {
 pub fn now_playing_view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     let pl = s.player();
     let Some(v) = &pl.video else {
-        return widgets::empty_state(t("Nothing playing"), t("Pick a song or video to start listening"), p);
+        return widgets::empty_state(
+            t("Nothing playing"),
+            t("Pick a song or video to start listening"),
+            p,
+        );
     };
     let art_size = (width * 0.34).clamp(240.0, 440.0);
+    if !pl.audio_only {
+        pl.update_render_size(art_size, art_size, s.scale_factor);
+    }
     let mut visual = el()
         .size(art_size, art_size)
         .radius(16.0)
@@ -182,6 +233,7 @@ pub fn now_playing_view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     let vid_id = v.id.clone();
     let left = col()
         .grow(1.0)
+        .min_w(0.0)
         .h(height)
         .center()
         .gap(16.0)
@@ -194,7 +246,11 @@ pub fn now_playing_view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                 .gap(8.0)
                 .child(widgets::pill_btn(
                     "np-mode",
-                    if pl.audio_only { t("Show video") } else { t("Audio only") },
+                    if pl.audio_only {
+                        t("Show video")
+                    } else {
+                        t("Audio only")
+                    },
                     Some("headphones"),
                     pl.audio_only,
                     p,
@@ -223,6 +279,7 @@ pub fn now_playing_view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                 )),
         );
 
+    let loop_on = pl.loop_queue;
     let mut q_col = col()
         .key("music-queue")
         .w(380.0)
@@ -246,22 +303,52 @@ pub fn now_playing_view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                             p,
                             |s: &mut AppState, _| s.player_mut().shuffle_queue(),
                         ))
-                        .child(widgets::icon_btn(
-                            "mq-loop",
-                            "repeat",
-                            t("Loop queue"),
-                            p,
-                            |s: &mut AppState, _| {
-                                let next = !s.player().loop_queue;
-                                s.player_mut().loop_queue = next;
-                            },
-                        )),
+                        .child(
+                            el().key("mq-loop")
+                                .role("button")
+                                .label(t("Loop queue"))
+                                .size(36.0, 36.0)
+                                .radius(18.0)
+                                .center()
+                                .cursor(Cursor::Pointer)
+                                .fill(if loop_on {
+                                    p.accent.alpha(0.2)
+                                } else {
+                                    Color::TRANSPARENT
+                                })
+                                .hover(p.hover)
+                                .on_press(|s: &mut AppState| {
+                                    let next = !s.player().loop_queue;
+                                    s.player_mut().loop_queue = next;
+                                })
+                                .child(icon(
+                                    "repeat",
+                                    18.0,
+                                    if loop_on { p.accent } else { p.text },
+                                )),
+                        ),
                 ),
         );
     for (i, item) in pl.queue.iter().enumerate() {
         let active = pl.queue_pos == Some(i);
-        q_col = q_col.child(compact_video_row(format!("mq-{i}"), item, active, p));
+        let vid = item.clone();
+        q_col = q_col.child(compact_video_row_with_press(
+            format!("mq-{i}"),
+            item,
+            active,
+            p,
+            move |s: &mut AppState, _| {
+                let p = s.player_mut();
+                p.queue_pos = Some(i);
+                p.play(vid.clone(), None);
+            },
+        ));
     }
 
-    row().key("music-now-playing").size(width, height).fill(p.bg).child(left).child(q_col)
+    row()
+        .key("music-now-playing")
+        .size(width, height)
+        .fill(p.bg)
+        .child(left)
+        .child(q_col)
 }

@@ -4,10 +4,13 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock, mpsc};
 
 const MAX_URLS: usize = 360;
+const FALLBACK_MAX_W: u32 = 854;
+const FALLBACK_MAX_H: u32 = 480;
 
 struct LoaderState {
     cache: Option<Arc<ImageCache>>,
     images: HashMap<String, Image>,
+    fallback: HashMap<String, Pixels>,
     order: VecDeque<String>,
     pending: HashMap<String, Pixels>,
     icons: HashMap<String, Image>,
@@ -21,11 +24,28 @@ fn state() -> &'static Mutex<LoaderState> {
         Mutex::new(LoaderState {
             cache: None,
             images: HashMap::new(),
+            fallback: HashMap::new(),
             order: VecDeque::new(),
             pending: HashMap::new(),
             icons: HashMap::new(),
         })
     })
+}
+
+fn touch_lru(order: &mut VecDeque<String>, url: &str) {
+    if let Some(pos) = order.iter().position(|u| u == url) {
+        order.remove(pos);
+    }
+    order.push_back(url.to_string());
+}
+
+fn evict_over(st: &mut LoaderState, max: usize) {
+    while st.order.len() > max {
+        if let Some(old) = st.order.pop_front() {
+            st.images.remove(&old);
+            st.fallback.remove(&old);
+        }
+    }
 }
 
 pub fn init(waker: Waker) {
@@ -47,27 +67,33 @@ fn ensure_workers() -> &'static mpsc::Sender<(String, Pixels)> {
                     let job = rx.lock().recv();
                     let Ok((url, pixels)) = job else { break };
                     let Ok(bytes) = crate::api::http::get_bytes(&url, &[]) else {
+                        state().lock().pending.remove(&url);
                         continue;
                     };
-                    let st = state().lock();
-                    if let Some(cache) = st.cache.clone() {
-                        drop(st);
+                    let cache = state().lock().cache.clone();
+                    if let Some(cache) = cache {
                         let img = cache.load(Arc::<[u8]>::from(bytes));
                         let mut st = state().lock();
                         st.pending.remove(&url);
                         st.images.insert(url.clone(), img);
-                        st.order.push_back(url);
-                        while st.order.len() > MAX_URLS {
-                            if let Some(old) = st.order.pop_front() {
-                                st.images.remove(&old);
-                            }
-                        }
+                        touch_lru(&mut st.order, &url);
+                        evict_over(&mut st, MAX_URLS);
                         crate::events::refresh();
-                    } else if let Ok(decoded) = image::load_from_memory(&bytes) {
+                    } else if let Ok(mut decoded) = image::load_from_memory(&bytes) {
+                        if decoded.width() > FALLBACK_MAX_W || decoded.height() > FALLBACK_MAX_H {
+                            decoded = decoded.thumbnail(FALLBACK_MAX_W, FALLBACK_MAX_H);
+                        }
                         let rgba = decoded.to_rgba8();
                         let (w, h) = rgba.dimensions();
                         pixels.set(w, h, rgba.into_raw());
+                        let mut st = state().lock();
+                        st.pending.remove(&url);
+                        st.fallback.insert(url.clone(), pixels);
+                        touch_lru(&mut st.order, &url);
+                        evict_over(&mut st, MAX_URLS);
                         crate::events::refresh();
+                    } else {
+                        state().lock().pending.remove(&url);
                     }
                 });
         }
@@ -80,8 +106,13 @@ pub fn url_pixels(url: &str) -> Option<Pixels> {
         return None;
     }
     let mut st = state().lock();
-    if let Some(img) = st.images.get(url) {
-        return Some(img.pixels().clone());
+    if let Some(px) = st.images.get(url).map(|img| img.pixels().clone()) {
+        touch_lru(&mut st.order, url);
+        return Some(px);
+    }
+    if let Some(px) = st.fallback.get(url).cloned() {
+        touch_lru(&mut st.order, url);
+        return Some(px);
     }
     if let Some(px) = st.pending.get(url) {
         return Some(px.clone());
@@ -108,9 +139,5 @@ pub fn icon_pixels(name: &str) -> Option<Pixels> {
 
 pub fn clear_old() {
     let mut st = state().lock();
-    while st.order.len() > 160 {
-        if let Some(old) = st.order.pop_front() {
-            st.images.remove(&old);
-        }
-    }
+    evict_over(&mut st, 160);
 }

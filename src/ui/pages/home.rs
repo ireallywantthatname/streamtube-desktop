@@ -112,7 +112,7 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                     }
                     grid_rows = grid_rows.child(r);
                 }
-                grid_rows = grid_rows.child(channel_row(format!("hc-{idx}-{}", ch.id), ch, p));
+                grid_rows = grid_rows.child(channel_row(format!("hc-{idx}-{}", ch.id), ch, p, s));
                 continue;
             }
         }

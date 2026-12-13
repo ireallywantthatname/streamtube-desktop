@@ -70,6 +70,7 @@ fn main() {
         .keep_running()
         .on_frame_drawn(|_| crate::display::mark_drawn())
         .on_window_geometry(ui::app::on_window_geometry)
+        .on_key_up_capture(ui::app::on_key_up)
         .on_close_request(ui::app::on_close_request)
         .on_quit(|s: &mut AppState, tx| ui::app::flush_on_exit(s, tx));
 
