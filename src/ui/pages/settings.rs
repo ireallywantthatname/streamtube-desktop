@@ -1690,7 +1690,9 @@ fn section_downloads(s: &AppState, st: &store::Settings, p: Pal) -> El {
     let ffmpeg_installed = s.cached_ffmpeg.is_some();
     let ytdlp_fetch = downloads::ytdlp_fetch();
     let ffmpeg_fetch = downloads::ffmpeg_fetch();
-    let ytdlp_ver = ytdlp_installed.then(downloads::ytdlp_version).flatten();
+    let ytdlp_ver = ytdlp_installed
+        .then_some(s.cached_ytdlp_version.as_deref())
+        .flatten();
 
     let ytdlp_label = match (ytdlp_installed, ytdlp_fetch) {
         (_, Some(ToolFetch::Downloading(pct))) => format!("yt-dlp {pct}%"),
@@ -2033,5 +2035,21 @@ mod tests {
         assert!(!CODEC_OPTIONS.iter().any(|(id, _)| *id == "avc"));
         let backends: Vec<&str> = STREAM_BACKEND_OPTIONS.iter().map(|(id, _)| *id).collect();
         assert_eq!(backends, vec!["auto", "tv", "visionos", "android_vr", "ytdlp"]);
+    }
+
+    #[test]
+    fn downloads_settings_renders_cached_ytdlp_version_without_blocking() {
+        use crate::ui::state::{AppState, SettingsSection};
+        use crate::ui::{Route, app::view};
+        use rune::{Env, Runtime};
+
+        let mut s = AppState::new();
+        s.settings_section = SettingsSection::Downloads;
+        s.cached_ytdlp = Some("/nonexistent/yt-dlp".into());
+        s.cached_ytdlp_version = Some("2026.12.01".into());
+        let mut rt = Runtime::new(s, view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.update(|state, tx| state.navigate(Route::Settings, tx));
+        rt.frame(0.0);
+        assert!(rt.find_by_role("button", "yt-dlp 2026.12.01").is_ok());
     }
 }

@@ -851,8 +851,7 @@ pub fn reveal_in_folder(path: &str) {
     });
 }
 
-pub fn ytdlp_version() -> Option<String> {
-    let bin = streams::ytdlp_path()?;
+pub fn ytdlp_version_for(bin: &str) -> Option<String> {
     let out = Command::new(bin).arg("--version").output().ok()?;
     if !out.status.success() {
         return None;

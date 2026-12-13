@@ -400,6 +400,8 @@ pub struct AppState {
     pub cached_playlist_items: HashMap<i64, HashSet<String>>,
     pub cached_tools_gen: u64,
     pub cached_ytdlp: Option<String>,
+    pub cached_ytdlp_version: Option<String>,
+    pub ytdlp_version_serial: u64,
     pub cached_ffmpeg: Option<String>,
     pub save_remote_playlists: Vec<PlaylistItem>,
     pub save_remote_contains: HashMap<String, bool>,
@@ -499,6 +501,8 @@ impl AppState {
             cached_playlist_items: HashMap::new(),
             cached_tools_gen: u64::MAX,
             cached_ytdlp: None,
+            cached_ytdlp_version: None,
+            ytdlp_version_serial: 0,
             cached_ffmpeg: None,
             save_remote_playlists: Vec::new(),
             save_remote_contains: HashMap::new(),
@@ -545,6 +549,19 @@ impl AppState {
         self.cached_tools_gen = gen_now;
         self.cached_ytdlp = crate::api::streams::ytdlp_path();
         self.cached_ffmpeg = crate::downloads::ffmpeg_path();
+        self.cached_ytdlp_version = None;
+        self.ytdlp_version_serial += 1;
+        if let Some(bin) = self.cached_ytdlp.clone() {
+            let serial = self.ytdlp_version_serial;
+            std::thread::spawn(move || {
+                let ver = crate::downloads::ytdlp_version_for(&bin);
+                dispatch(move |state, _| {
+                    if state.ytdlp_version_serial == serial {
+                        state.cached_ytdlp_version = ver;
+                    }
+                });
+            });
+        }
         true
     }
 
