@@ -159,6 +159,7 @@ pub struct Player {
     pub muted: bool,
     pub speed: f64,
     pub boost: Option<f64>,
+    speed_user_set: bool,
     pub fps: f64,
     pub eof: bool,
     pub video_size: (f64, f64),
@@ -243,6 +244,7 @@ impl Player {
             muted: false,
             speed: s.default_speed,
             boost: None,
+            speed_user_set: false,
             fps: 0.0,
             eof: false,
             video_size: (1280.0, 720.0),
@@ -454,6 +456,7 @@ impl Player {
         self.storyboard = None;
         self.audio_track = None;
         self.scrub_hover = None;
+        self.speed_user_set = false;
 
         let resume = start.or_else(|| {
             let s = store::settings_snapshot();
@@ -566,10 +569,10 @@ impl Player {
                     }
                     if v.channel_id.is_none() && !info.channel_id.is_empty() {
                         v.channel_id = Some(info.channel_id.clone());
-                        self.channel_id = Some(info.channel_id.clone());
                     }
                     v.is_live = info.is_live;
                 }
+                self.apply_channel_id((!info.channel_id.is_empty()).then(|| info.channel_id.clone()));
                 if info.length_secs > 0 {
                     self.duration = info.length_secs as f64;
                 }
@@ -1169,6 +1172,7 @@ impl Player {
         let clamped = (speed * 100.0).round() / 100.0;
         let clamped = clamped.clamp(0.25, 4.0);
         self.speed = clamped;
+        self.speed_user_set = true;
         if let Some(m) = &self.mpv {
             m.set_f64("speed", clamped);
         }
@@ -1179,6 +1183,31 @@ impl Player {
             }
         } else if s.remember_speed {
             store::update_settings(|st| st.last_speed = Some(clamped));
+        }
+    }
+
+    pub fn apply_channel_id(&mut self, channel_id: Option<String>) {
+        let Some(ch) = channel_id.filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if let Some(v) = &mut self.video {
+            if v.channel_id.is_none() {
+                v.channel_id = Some(ch.clone());
+            }
+        }
+        if self.channel_id.as_deref() == Some(ch.as_str()) {
+            return;
+        }
+        self.channel_id = Some(ch.clone());
+        let s = store::settings_snapshot();
+        if s.remember_speed_per_channel && !self.speed_user_set {
+            let next = store::channel_speed(&ch).unwrap_or(s.default_speed);
+            self.speed = next;
+            if self.boost.is_some() {
+                self.boost = Some(next);
+            } else if let Some(m) = &self.mpv {
+                m.set_f64("speed", next);
+            }
         }
     }
 
@@ -1854,5 +1883,79 @@ mod tests {
         assert!(!p.loading);
         assert!(!p.buffering);
         assert_eq!(p.error.as_deref(), Some("stream failed permanently"));
+    }
+
+    struct ChannelSpeedGuard {
+        channel_id: String,
+        prev_remember_per_channel: bool,
+        prev_default_speed: f64,
+    }
+
+    impl ChannelSpeedGuard {
+        fn new(channel_id: &str, remember_per_channel: bool, default_speed: f64) -> Self {
+            let snap = store::settings_snapshot();
+            let guard = Self {
+                channel_id: channel_id.to_string(),
+                prev_remember_per_channel: snap.remember_speed_per_channel,
+                prev_default_speed: snap.default_speed,
+            };
+            store::update_settings(|st| {
+                st.remember_speed_per_channel = remember_per_channel;
+                st.default_speed = default_speed;
+            });
+            guard
+        }
+    }
+
+    impl Drop for ChannelSpeedGuard {
+        fn drop(&mut self) {
+            store::clear_channel_speed(&self.channel_id);
+            store::update_settings(|st| {
+                st.remember_speed_per_channel = self.prev_remember_per_channel;
+                st.default_speed = self.prev_default_speed;
+            });
+        }
+    }
+
+    #[test]
+    fn channel_speed_applies_when_channel_id_resolves_after_play() {
+        let _lock = store::HISTORY_TEST_LOCK.lock();
+        let ch_id = "UCchannelSpeedResolveTest";
+        let _guard = ChannelSpeedGuard::new(ch_id, true, 1.0);
+        store::set_channel_speed(ch_id, 1.75);
+
+        let mut p = Player::new();
+        p.play(
+            VideoItem {
+                id: "vid-ch-speed-1".into(),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(p.speed, 1.0);
+
+        p.apply_channel_id(Some(ch_id.into()));
+        assert_eq!(p.speed, 1.75);
+        assert_eq!(p.channel_id.as_deref(), Some(ch_id));
+    }
+
+    #[test]
+    fn resolved_channel_id_does_not_overwrite_manual_speed() {
+        let _lock = store::HISTORY_TEST_LOCK.lock();
+        let ch_id = "UCchannelSpeedManualTest";
+        let _guard = ChannelSpeedGuard::new(ch_id, true, 1.0);
+        store::set_channel_speed(ch_id, 1.75);
+
+        let mut p = Player::new();
+        p.play(
+            VideoItem {
+                id: "vid-ch-speed-2".into(),
+                ..Default::default()
+            },
+            None,
+        );
+        p.set_speed(1.25);
+        p.apply_channel_id(Some(ch_id.into()));
+        assert_eq!(p.speed, 1.25);
     }
 }

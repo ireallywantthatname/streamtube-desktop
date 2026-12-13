@@ -2322,6 +2322,7 @@ fn apply_watch_info_to_player(p: &mut Player, info: &WatchInfo, settings: &store
     v.channel_avatar = info.channel.avatar.clone();
     v.is_live = info.is_live;
     store::history_fill_details(v);
+    p.apply_channel_id((!info.channel.id.is_empty()).then(|| info.channel.id.clone()));
     p.chapters = if info.chapters.is_empty() {
         innertube::chapters_from_description(&info.description)
     } else {
