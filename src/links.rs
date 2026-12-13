@@ -88,6 +88,16 @@ pub fn listen() {
     });
 }
 
+pub fn cleanup() {
+    let p = port_file();
+    if let Ok(s) = std::fs::read_to_string(&p) {
+        let pid = s.split_whitespace().nth(1).and_then(|v| v.parse::<u32>().ok());
+        if pid == Some(std::process::id()) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 fn parse_request<'a>(line: &'a str, token: &str) -> Option<&'a str> {
     let payload = line.trim_end_matches(['\r', '\n']).strip_prefix("STREAMTUBE ")?;
     check_token(payload, token)

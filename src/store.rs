@@ -145,7 +145,6 @@ pub struct Settings {
     pub always_show_tab_bar: bool,
     #[serde(default)]
     pub only_youtube_playlists_in_save: bool,
-    pub delete_installer_after_update: bool,
 }
 
 impl Default for Settings {
@@ -235,7 +234,6 @@ impl Default for Settings {
             normalize_volume: false,
             always_show_tab_bar: false,
             only_youtube_playlists_in_save: false,
-            delete_installer_after_update: true,
             download_dir: dirs::download_dir()
                 .map(|d| d.join("Stream Tube").to_string_lossy().into_owned())
                 .unwrap_or_default(),

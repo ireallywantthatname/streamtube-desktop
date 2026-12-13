@@ -15,8 +15,8 @@ use crate::store;
 use crate::tray::TrayCommand;
 use rune::tok::motion;
 use rune::{
-    BackdropBlur, Color, Cursor, Cx, El, Key, KeyEvent, MediaKey, ScrollSpec, Tx, Waker, col, el,
-    row, text, text_input,
+    BackdropBlur, CloseResponse, Color, Cursor, Cx, El, Key, KeyEvent, MediaKey, ScrollSpec, Tx,
+    Waker, WindowGeometry, col, el, row, text, text_input,
 };
 use std::time::{Duration, Instant};
 
@@ -127,15 +127,43 @@ pub fn setup(s: &mut AppState, waker: Waker) {
     s.attach_waker(waker);
     downloads::load_history();
     crate::mpris::init();
-    crate::links::listen();
     crate::tray::sync_enabled();
     super::app_icon::apply();
     crate::updater::check_on_startup();
     s.ensure_current_route_loaded();
 }
 
+pub fn on_window_geometry(s: &mut AppState, geom: WindowGeometry, _tx: &mut Tx) -> bool {
+    let scale = (geom.scale_factor as f32).clamp(0.5, 4.0);
+    s.scale_factor = scale;
+    if geom.physical_size.0 > 0 && geom.physical_size.1 > 0 {
+        let lw = geom.physical_size.0 as f32 / scale;
+        let lh = geom.physical_size.1 as f32 / scale;
+        if (lw - s.viewport.0).abs() > 0.5 || (lh - s.viewport.1).abs() > 0.5 {
+            s.viewport = (lw, lh);
+            if !geom.full_screen && !geom.maximized && lw >= 720.0 && lh >= 480.0 {
+                let val = serde_json::json!({ "w": lw.round(), "h": lh.round() });
+                store::kv_set("window", &val.to_string());
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub fn on_close_request(s: &mut AppState, tx: &mut Tx) -> CloseResponse {
+    if store::settings_snapshot().minimize_to_tray {
+        crate::tray::sync_enabled();
+        s.hide_main_window();
+        CloseResponse::Defer
+    } else {
+        flush_on_exit(s, tx);
+        tx.quit();
+        CloseResponse::Close
+    }
+}
+
 pub fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
-    crate::display::mark_drawn();
     let mut changed = false;
 
     for ev in events::drain() {
@@ -158,23 +186,17 @@ pub fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
             }
             AppEvent::Tray(cmd) => {
                 match cmd {
-                    TrayCommand::Show => {
-                        if let Some(h) = &s.window_handle {
-                            let _ = h.focus();
-                        }
-                    }
+                    TrayCommand::Show(token) => s.show_main_window(token),
                     TrayCommand::TogglePause => s.player_mut().toggle_pause(),
                     TrayCommand::Quit => {
-                        flush_on_exit(s);
+                        flush_on_exit(s, tx);
                         tx.quit();
                     }
                 }
                 changed = true;
             }
             AppEvent::OpenLink(arg) => {
-                if let Some(h) = &s.window_handle {
-                    let _ = h.focus();
-                }
+                s.show_main_window(None);
                 if let Some(route) = route_from_link(&arg) {
                     s.navigate(route, tx);
                     changed = true;
@@ -251,6 +273,9 @@ pub fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
 }
 
 fn apply_media_command(s: &mut AppState, cmd: MediaCommand, tx: &mut Tx) {
+    if !matches!(cmd, MediaCommand::Raise) && s.player().video.is_none() {
+        return;
+    }
     match cmd {
         MediaCommand::Play => {
             if s.player().paused || s.player().eof {
@@ -267,15 +292,21 @@ fn apply_media_command(s: &mut AppState, cmd: MediaCommand, tx: &mut Tx) {
         MediaCommand::Previous => s.play_previous(tx),
         MediaCommand::Seek(t) => s.player_mut().seek_to(t),
         MediaCommand::SeekBy(by) => s.player_mut().seek_by(by),
-        MediaCommand::Raise => {
-            if let Some(h) = &s.window_handle {
-                let _ = h.focus();
-            }
-        }
+        MediaCommand::Raise => s.show_main_window(None),
     }
 }
 
-pub fn flush_on_exit(s: &mut AppState) {
+pub fn flush_on_exit(s: &mut AppState, tx: &mut Tx) {
+    if s.flushed_on_exit {
+        return;
+    }
+    s.flushed_on_exit = true;
+    s.preview.stop();
+    pip::close_floating(s, tx);
+    if !s.fullscreen && s.viewport.0 >= 720.0 && s.viewport.1 >= 480.0 {
+        let val = serde_json::json!({ "w": s.viewport.0.round(), "h": s.viewport.1.round() });
+        store::kv_set("window", &val.to_string());
+    }
     for p in s.all_players_mut() {
         p.save_progress(true);
         p.finish_playback_history();
@@ -283,6 +314,7 @@ pub fn flush_on_exit(s: &mut AppState) {
     if let Some(pending) = crate::api::web::pending_reports() {
         let _ = pending.recv_timeout(Duration::from_secs(2));
     }
+    crate::links::cleanup();
     crate::tray::remove();
 }
 
@@ -1418,6 +1450,56 @@ fn modal_overlay(s: &AppState, modal: &Modal, p: Pal) -> El {
                         })),
                 );
             dialog_shell("clear-hist-dialog", t("Clear history"), body, p)
+        }
+        Modal::DownloadPrompt(prompt) => {
+            let (title, msg, primary_label, v1, f1, v2, is_ytdlp) = match prompt {
+                downloads::DownloadPrompt::NeedYtdlp { video, format } => (
+                    t("Download yt-dlp?"),
+                    crate::i18n::tf!(
+                        "High-quality downloads need yt-dlp ({0} from GitHub). You can download yt-dlp once or download 360p directly.",
+                        downloads::YTDLP_SIZE
+                    ),
+                    crate::i18n::tf!("Download yt-dlp ({0})", downloads::YTDLP_SIZE),
+                    video.clone(),
+                    format.clone(),
+                    video.clone(),
+                    true,
+                ),
+                downloads::DownloadPrompt::NeedFfmpeg { video, format } => (
+                    t("Download FFmpeg?"),
+                    crate::i18n::tf!(
+                        "Merging video and audio needs FFmpeg ({0} from GitHub). You can download FFmpeg once or download 360p directly.",
+                        downloads::FFMPEG_SIZE
+                    ),
+                    crate::i18n::tf!("Download FFmpeg ({0})", downloads::FFMPEG_SIZE),
+                    video.clone(),
+                    format.clone(),
+                    video.clone(),
+                    false,
+                ),
+            };
+            let body = col()
+                .w_full()
+                .gap(12.0)
+                .child(text(msg).font(p.body()).color(p.text2).wrap())
+                .child(
+                    row()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(widgets::accent_btn("dl-tool-yes", &primary_label, p, move |s, _| {
+                            s.modal = None;
+                            if is_ytdlp {
+                                downloads::queue_for_ytdlp(v1.clone(), f1.clone());
+                            } else {
+                                downloads::queue_for_ffmpeg(v1.clone(), f1.clone());
+                            }
+                        }))
+                        .child(widgets::pill_btn("dl-tool-360", t("Download 360p"), None, false, p, move |s, _| {
+                            s.modal = None;
+                            downloads::start(v2.clone(), Some("single".into()));
+                        })),
+                );
+            dialog_shell("dl-tool-dialog", title, body, p)
         }
     }
 }

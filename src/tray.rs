@@ -3,9 +3,9 @@ use crate::i18n::t;
 use parking_lot::Mutex;
 use rune::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
-    Show,
+    Show(Option<String>),
     TogglePause,
     Quit,
 }
@@ -61,12 +61,11 @@ pub fn sync_enabled() {
     };
     let spec = TraySpec::new("streamtube", "Stream Tube", icon)
         .tooltip("Stream Tube")
-        .icon_name("streamtube")
         .menu(menu_items());
     match Tray::new(spec, |event| match event {
-        TrayEvent::Activate { .. } => emit(AppEvent::Tray(TrayCommand::Show)),
+        TrayEvent::Activate { token } => emit(AppEvent::Tray(TrayCommand::Show(token))),
         TrayEvent::Menu(id) => match id.as_str() {
-            "show" => emit(AppEvent::Tray(TrayCommand::Show)),
+            "show" => emit(AppEvent::Tray(TrayCommand::Show(None))),
             "play_pause" => emit(AppEvent::Tray(TrayCommand::TogglePause)),
             "quit" => emit(AppEvent::Tray(TrayCommand::Quit)),
             _ => {}
@@ -83,6 +82,12 @@ pub fn update_icon(accent: u32) {
         if let Ok(icon) = TrayIcon::from_png(icon_png(accent)) {
             let _ = tray.set_icon(icon);
         }
+    }
+}
+
+pub fn refresh_menu() {
+    if let Some(tray) = TRAY.lock().as_ref() {
+        let _ = tray.set_menu(menu_items());
     }
 }
 

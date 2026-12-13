@@ -9,7 +9,7 @@ use crate::i18n::t;
 use crate::player::controller::{KeyboardFeedback, Player};
 use crate::player::preview::Preview;
 use crate::store;
-use rune::{TextEdit, Tx, Waker, WindowHandle};
+use rune::{AppHandle, TextEdit, Tx, Waker, WindowHandle};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -73,6 +73,7 @@ pub enum Modal {
     Update,
     AuthDevice(DeviceCode),
     ConfirmClearHistory,
+    DownloadPrompt(crate::downloads::DownloadPrompt),
 }
 
 #[derive(Clone)]
@@ -301,9 +302,11 @@ pub struct AppState {
     pub player_hovered: bool,
     pub space_down_at: Option<Instant>,
     pub waker: Option<Waker>,
-    pub window_handle: Option<WindowHandle>,
+    pub app_handle: Option<AppHandle<AppState>>,
     pub pip_handle: Option<WindowHandle>,
     pub viewport: (f32, f32),
+    pub scale_factor: f32,
+    pub flushed_on_exit: bool,
     pub browser_signin_busy: bool,
     pub browser_signin_cancel: Arc<AtomicBool>,
     pub browser_signin_ready: Arc<AtomicBool>,
@@ -371,9 +374,11 @@ impl AppState {
             player_hovered: false,
             space_down_at: None,
             waker: None,
-            window_handle: None,
+            app_handle: None,
             pip_handle: None,
             viewport: (1440.0, 900.0),
+            scale_factor: 1.0,
+            flushed_on_exit: false,
             browser_signin_busy: false,
             browser_signin_cancel: Arc::new(AtomicBool::new(false)),
             browser_signin_ready: Arc::new(AtomicBool::new(false)),
@@ -473,8 +478,25 @@ impl AppState {
         p.paused || p.loading || p.error.is_some() || self.player_menu.is_some() || Instant::now() < self.controls_until
     }
 
-    pub fn open_update_modal(&mut self) {
-        self.modal = Some(Modal::Update);
+    pub fn open_update_modal(&mut self, manual: bool) {
+        if manual || self.modal.is_none() {
+            self.modal = Some(Modal::Update);
+        }
+    }
+
+    pub fn show_main_window(&self, token: Option<String>) {
+        if let Some(h) = &self.app_handle {
+            match token {
+                Some(tok) if !tok.is_empty() => h.activate(tok),
+                _ => h.open(),
+            }
+        }
+    }
+
+    pub fn hide_main_window(&self) {
+        if let Some(h) = &self.app_handle {
+            h.hide();
+        }
     }
 
     pub fn ensure_current_route_loaded(&mut self) {

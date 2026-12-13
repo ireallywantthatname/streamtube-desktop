@@ -80,32 +80,119 @@ pub fn start(video: VideoItem, format: Option<String>) {
     start_with_track(video, format, None);
 }
 
+#[derive(Clone, Debug)]
+pub enum DownloadPrompt {
+    NeedYtdlp { video: VideoItem, format: String },
+    NeedFfmpeg { video: VideoItem, format: String },
+}
+
 pub fn start_with_track(video: VideoItem, format: Option<String>, track: Option<CaptionTrack>) {
     let s = store::settings_snapshot();
-    if !s.download_dir_chosen && s.download_dir.is_empty() {
-        if let Some(dir) = dirs::download_dir().or_else(dirs::home_dir) {
-            store::update_settings(|st| {
-                st.download_dir = dir.to_string_lossy().into_owned();
-                st.download_dir_chosen = true;
+    if !s.download_dir_chosen {
+        let video_c = video.clone();
+        let format_c = format.clone();
+        let track_c = track.clone();
+        crate::events::dispatch(move |_state, tx| {
+            let opts = rune::FileDialogOptions {
+                title: translate("Choose download folder").into(),
+                ..Default::default()
+            };
+            tx.open_folder(opts, move |state: &mut crate::ui::state::AppState, res, _| {
+                if let Ok(Some(dir)) = res {
+                    let d = dir.to_string_lossy().into_owned();
+                    store::update_settings(|st| {
+                        st.download_dir = d.clone();
+                        st.download_dir_chosen = true;
+                    });
+                    state.download_dir_edit = rune::TextEdit::new(&d);
+                    start_with_track(video_c.clone(), format_c.clone(), track_c.clone());
+                }
             });
-        }
+        });
+        return;
     }
     let fmt = format.unwrap_or_else(|| store::settings_snapshot().download_format.clone());
     let transcript = TRANSCRIPTS.iter().any(|(format, _)| *format == fmt);
-    if !transcript && fmt != "audio" && fmt != "single" && streams::ytdlp_path().is_none() {
-        PENDING.lock().push((video, Some(fmt)));
-        if !YTDLP_FETCHING.load(Ordering::SeqCst) {
-            fetch_ytdlp();
+    if !transcript && fmt != "audio" && fmt != "single" {
+        let mut pending = TOOLS_PENDING.lock();
+        if streams::ytdlp_path().is_none() {
+            if YTDLP_FETCHING.load(Ordering::SeqCst) {
+                pending.ytdlp.push((video, fmt));
+                return;
+            }
+            drop(pending);
+            let prompt = DownloadPrompt::NeedYtdlp { video, format: fmt };
+            crate::events::dispatch(move |state, _| {
+                state.modal = Some(crate::ui::state::Modal::DownloadPrompt(prompt));
+            });
+            return;
         }
+        if ffmpeg_path().is_none() {
+            if FFMPEG_FETCHING.load(Ordering::SeqCst) {
+                pending.ffmpeg.push((video, fmt));
+                return;
+            }
+            drop(pending);
+            let prompt = DownloadPrompt::NeedFfmpeg { video, format: fmt };
+            crate::events::dispatch(move |state, _| {
+                state.modal = Some(crate::ui::state::Modal::DownloadPrompt(prompt));
+            });
+            return;
+        }
+    }
+    enqueue_job(video, fmt, track);
+}
+
+pub fn queue_for_ytdlp(video: VideoItem, format: String) {
+    let mut pending = TOOLS_PENDING.lock();
+    if streams::ytdlp_path().is_some() {
+        drop(pending);
+        start(video, Some(format));
         return;
     }
-    if !transcript && fmt != "audio" && fmt != "single" && streams::ytdlp_path().is_some() && ffmpeg_path().is_none() {
-        PENDING.lock().push((video, Some(fmt)));
-        if !FFMPEG_FETCHING.load(Ordering::SeqCst) {
-            fetch_ffmpeg();
-        }
+    pending.ytdlp.push((video, format));
+    drop(pending);
+    fetch_ytdlp();
+}
+
+pub fn queue_for_ffmpeg(video: VideoItem, format: String) {
+    let mut pending = TOOLS_PENDING.lock();
+    if ffmpeg_path().is_some() {
+        drop(pending);
+        start(video, Some(format));
         return;
     }
+    pending.ffmpeg.push((video, format));
+    drop(pending);
+    fetch_ffmpeg();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimSlot {
+    Claimed,
+    Busy,
+    Cancelled,
+}
+
+pub(crate) fn claim_slot(jobs: &Mutex<Vec<Job>>, jid: u64, cancel: &AtomicBool) -> ClaimSlot {
+    let mut list = jobs.lock();
+    if cancel.load(Ordering::SeqCst) {
+        if let Some(j) = list.iter_mut().find(|j| j.id == jid) {
+            j.status = JobStatus::Cancelled;
+        }
+        return ClaimSlot::Cancelled;
+    }
+    let running = list.iter().filter(|j| j.status == JobStatus::Running).count();
+    if running >= 3 {
+        return ClaimSlot::Busy;
+    }
+    if let Some(j) = list.iter_mut().find(|j| j.id == jid) {
+        j.status = JobStatus::Running;
+    }
+    ClaimSlot::Claimed
+}
+
+fn enqueue_job(video: VideoItem, fmt: String, track: Option<CaptionTrack>) {
     let id = state().next.fetch_add(1, Ordering::SeqCst) + 1;
     let job = Job {
         id,
@@ -132,17 +219,20 @@ pub fn start_with_track(video: VideoItem, format: Option<String>, track: Option<
             crate::events::refresh();
         };
         loop {
-            if cancel.load(Ordering::SeqCst) {
-                update(&|j| j.status = JobStatus::Cancelled);
-                return;
+            match claim_slot(&jobs, jid, &cancel) {
+                ClaimSlot::Claimed => {
+                    crate::events::refresh();
+                    break;
+                }
+                ClaimSlot::Cancelled => {
+                    crate::events::refresh();
+                    return;
+                }
+                ClaimSlot::Busy => {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
             }
-            let running = jobs.lock().iter().filter(|j| j.status == JobStatus::Running).count();
-            if running < 3 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(400));
         }
-        update(&|j| j.status = JobStatus::Running);
         let res = run_job(&job, track.as_ref(), &cancel, &|p, detail| {
             update(&|j| {
                 j.progress = p;
@@ -213,7 +303,7 @@ fn mp4_format(height: u16) -> String {
 fn run_job(
     job: &Job,
     track: Option<&CaptionTrack>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     progress: &dyn Fn(f32, &str),
 ) -> anyhow::Result<String> {
     let s = store::settings_snapshot();
@@ -274,7 +364,7 @@ fn ytdlp_download(
     s: &store::Settings,
     ytdlp_name: Option<&str>,
     cookies: Option<&std::path::Path>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     progress: &dyn Fn(f32, &str),
 ) -> anyhow::Result<String> {
     let merge_mp4 = job.format.starts_with("mp4");
@@ -351,7 +441,7 @@ fn ytdlp_run(
     merge_mp4: bool,
     name: Option<&str>,
     cookies: Option<&std::path::Path>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     progress: &dyn Fn(f32, &str),
 ) -> anyhow::Result<String> {
     let mut cmd = Command::new(bin);
@@ -394,6 +484,31 @@ fn ytdlp_run(
     progress(0.0, translate("Getting video info…"));
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let child_pid = child.id();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_w = done.clone();
+    let cancel_w = cancel.clone();
+    let watcher = std::thread::spawn(move || {
+        while !done_w.load(Ordering::Acquire) {
+            if cancel_w.load(Ordering::SeqCst) {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &child_pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if !done_w.load(Ordering::Acquire) {
+                    let _ = Command::new("kill")
+                        .args(["-KILL", &child_pid.to_string()])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
     let err_reader = std::thread::spawn(move || {
         let mut b = Vec::new();
         let _ = std::io::Read::read_to_end(&mut BufReader::new(stderr), &mut b);
@@ -401,10 +516,12 @@ fn ytdlp_run(
     });
     let mut final_path = String::new();
     let (mut phase, mut last_pct) = (0u32, 0.0f32);
+    let mut was_cancelled = false;
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         if cancel.load(Ordering::SeqCst) {
+            was_cancelled = true;
             let _ = child.kill();
-            anyhow::bail!("cancelled");
+            break;
         }
         if let Some(rest) = line.strip_prefix("[dl]") {
             let mut parts = rest.trim().split('|');
@@ -434,8 +551,14 @@ fn ytdlp_run(
             final_path = line.trim().to_string();
         }
     }
-    let status = child.wait()?;
+    let status = child.wait();
+    done.store(true, Ordering::Release);
+    let _ = watcher.join();
     let err = err_reader.join().unwrap_or_default();
+    if was_cancelled || cancel.load(Ordering::SeqCst) {
+        anyhow::bail!("cancelled");
+    }
+    let status = status?;
     if !status.success() {
         let last = err
             .lines()
@@ -714,6 +837,56 @@ pub fn open_file(path: &str) {
     });
 }
 
+pub fn reveal_in_folder(path: &str) {
+    let target = std::path::Path::new(path);
+    let dir = if target.is_dir() {
+        target.to_path_buf()
+    } else if let Some(p) = target.parent() {
+        p.to_path_buf()
+    } else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let _ = open::that(&dir);
+    });
+}
+
+pub fn ytdlp_version() -> Option<String> {
+    let bin = streams::ytdlp_path()?;
+    let out = Command::new(bin).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!v.is_empty()).then_some(v)
+}
+
+pub fn update_ytdlp() {
+    let Some(bin) = streams::ytdlp_path() else {
+        fetch_ytdlp();
+        return;
+    };
+    crate::events::toast(translate("Updating yt-dlp…"));
+    std::thread::spawn(move || {
+        match Command::new(&bin).arg("-U").output() {
+            Ok(out) if out.status.success() => {
+                streams::reset_ytdlp_cache();
+                TOOLS_GEN.fetch_add(1, Ordering::SeqCst);
+                crate::events::refresh();
+                crate::events::toast(translate("yt-dlp updated"));
+            }
+            Ok(out) => {
+                let msg = String::from_utf8_lossy(&out.stderr);
+                let line = msg.lines().last().unwrap_or("update failed");
+                crate::events::toast(tf!("yt-dlp update failed: {0}", line));
+            }
+            Err(e) => {
+                crate::events::toast(tf!("yt-dlp update failed: {0}", e));
+            }
+        }
+    });
+}
+
 pub fn summary() -> (usize, f32) {
     let jobs = state().jobs.lock();
     let active: Vec<&Job> = jobs
@@ -784,8 +957,16 @@ pub fn load_history() {
     }
 }
 
+struct ToolsPending {
+    ytdlp: Vec<(VideoItem, String)>,
+    ffmpeg: Vec<(VideoItem, String)>,
+}
+
 static FFMPEG_FETCHING: AtomicBool = AtomicBool::new(false);
-static PENDING: Mutex<Vec<(VideoItem, Option<String>)>> = Mutex::new(Vec::new());
+static TOOLS_PENDING: Mutex<ToolsPending> = Mutex::new(ToolsPending {
+    ytdlp: Vec::new(),
+    ffmpeg: Vec::new(),
+});
 
 const FFMPEG_ASSET: (&str, &str, &str) = (
     "yt-dlp/FFmpeg-Builds",
@@ -832,6 +1013,22 @@ fn download_github_asset((repo, release, name): (&str, &str, &str), dest: &std::
     download_github_asset_progress((repo, release, name), dest, None)
 }
 
+fn file_sha256(path: &std::path::Path) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn download_github_asset_progress(
     (repo, release, name): (&str, &str, &str),
     dest: &std::path::Path,
@@ -860,13 +1057,15 @@ fn download_github_asset_progress(
         let size = asset.get("size").and_then(|s| s.as_u64());
         crate::api::http::download_to(url, &mut f, |done, total| {
             if let (Some(p), Some(t)) = (pct, total.or(size).filter(|t| *t > 0)) {
-                p.store(((done * 100) / t).min(100) as u32, Ordering::SeqCst);
-                crate::events::refresh();
+                let next = ((done * 100) / t).min(100) as u32;
+                if p.swap(next, Ordering::SeqCst) != next {
+                    crate::events::refresh();
+                }
             }
             true
         })?;
     }
-    if crate::updater::file_sha256(dest)? != sha {
+    if file_sha256(dest)? != sha {
         let _ = std::fs::remove_file(dest);
         anyhow::bail!("the downloaded {name} doesn't match its checksum");
     }
@@ -937,16 +1136,19 @@ pub fn fetch_ffmpeg() {
             let _ = std::fs::remove_dir_all(&tmp);
             Ok(())
         })();
-        FFMPEG_FETCHING.store(false, Ordering::SeqCst);
-        FFMPEG_PCT.store(IDLE, Ordering::SeqCst);
-        TOOLS_GEN.fetch_add(1, Ordering::SeqCst);
+        let pending: Vec<_> = {
+            let mut lock = TOOLS_PENDING.lock();
+            FFMPEG_FETCHING.store(false, Ordering::SeqCst);
+            FFMPEG_PCT.store(IDLE, Ordering::SeqCst);
+            TOOLS_GEN.fetch_add(1, Ordering::SeqCst);
+            std::mem::take(&mut lock.ffmpeg)
+        };
         crate::events::refresh();
-        let pending: Vec<_> = std::mem::take(&mut *PENDING.lock());
         match res {
             Ok(()) => {
                 crate::events::toast(translate("FFmpeg is ready"));
                 for (v, f) in pending {
-                    start(v, f);
+                    start(v, Some(f));
                 }
             }
             Err(e) => crate::events::toast(tf!("FFmpeg download failed: {0}", e)),
@@ -977,16 +1179,19 @@ pub fn fetch_ytdlp() {
             }
             Ok(())
         })();
-        YTDLP_FETCHING.store(false, Ordering::SeqCst);
-        YTDLP_PCT.store(IDLE, Ordering::SeqCst);
-        TOOLS_GEN.fetch_add(1, Ordering::SeqCst);
+        let pending: Vec<_> = {
+            let mut lock = TOOLS_PENDING.lock();
+            YTDLP_FETCHING.store(false, Ordering::SeqCst);
+            YTDLP_PCT.store(IDLE, Ordering::SeqCst);
+            TOOLS_GEN.fetch_add(1, Ordering::SeqCst);
+            std::mem::take(&mut lock.ytdlp)
+        };
         crate::events::refresh();
-        let pending: Vec<_> = std::mem::take(&mut *PENDING.lock());
         match res {
             Ok(()) => {
                 crate::events::toast(translate("yt-dlp is ready"));
                 for (v, f) in pending {
-                    start(v, f);
+                    start(v, Some(f));
                 }
             }
             Err(e) => crate::events::toast(tf!("yt-dlp download failed: {0}", e)),

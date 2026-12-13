@@ -20,7 +20,7 @@ mod tray;
 mod ui;
 mod updater;
 
-use rune::{App, AppSpec, QuitResponse};
+use rune::{App, AppSpec};
 use ui::state::AppState;
 
 fn saved_window_size() -> (f32, f32) {
@@ -42,7 +42,6 @@ fn main() {
         std::env::set_var("no_proxy", "127.0.0.1,localhost,::1");
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
     }
-    perf::init();
     let arg = std::env::args().nth(1).unwrap_or_default();
     if !arg.starts_with("--") && !display::relaunched() && links::forward_to_running(&arg) {
         return;
@@ -51,9 +50,9 @@ fn main() {
     api::web::sweep_cookie_files();
     perf::mark("store");
     display::choose();
+    perf::init();
+    links::listen();
     perf::mark("display");
-
-    rune::prewarm_gpu();
 
     let size = saved_window_size();
     let spec = AppSpec {
@@ -64,12 +63,22 @@ fn main() {
         ..AppSpec::new("Stream Tube", size, AppState::new, ui::app::view)
     };
 
-    App::new(spec)
+    let app = App::new(spec)
         .app_id("streamtube")
         .unfocused_fps(0.0)
-        .on_quit_request(|s: &mut AppState, _tx| {
-            ui::app::flush_on_exit(s);
-            QuitResponse::Quit
-        })
-        .run();
+        .media_keys()
+        .keep_running()
+        .on_frame_drawn(|_| crate::display::mark_drawn())
+        .on_window_geometry(ui::app::on_window_geometry)
+        .on_close_request(ui::app::on_close_request)
+        .on_quit(|s: &mut AppState, tx| ui::app::flush_on_exit(s, tx));
+
+    let handle = app.handle();
+    app.init(move || {
+        let mut st = AppState::new();
+        st.app_handle = Some(handle);
+        st.viewport = size;
+        st
+    })
+    .run();
 }

@@ -5,11 +5,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
 const MAX_REQUEST_BYTES: u64 = 8192;
+const MAX_PENDING_CASTS: usize = 8;
 
 struct Receiver {
     stopped: Arc<AtomicBool>,
@@ -48,7 +49,8 @@ pub fn addresses() -> std::io::Result<Vec<Ipv4Addr>> {
 }
 
 pub fn start(address: Ipv4Addr) -> anyhow::Result<()> {
-    if CASTING.lock().is_some() {
+    let mut slot = CASTING.lock();
+    if slot.is_some() {
         return Ok(());
     }
     anyhow::ensure!(address.is_private() || address.is_link_local(), "No private LAN address");
@@ -59,12 +61,23 @@ pub fn start(address: Ipv4Addr) -> anyhow::Result<()> {
     let local = format!("http://{}/{}", listener.local_addr()?, secret);
     let stopped = Arc::new(AtomicBool::new(false));
     let shutdown = stopped.clone();
+    let in_flight = Arc::new(AtomicUsize::new(0));
     std::thread::Builder::new().name("lan-cast".into()).spawn(move || {
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let pending = in_flight.clone();
                     let _ = reply(stream, &secret, |route| {
+                        let prev = pending.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            (n < MAX_PENDING_CASTS).then_some(n + 1)
+                        });
+                        if prev.is_err() {
+                            return false;
+                        }
+                        let dec = pending.clone();
                         crate::events::dispatch(move |state, tx| {
+                            dec.fetch_sub(1, Ordering::Release);
+                            state.show_main_window(None);
                             state.navigate(route, tx);
                         });
                         true
@@ -77,7 +90,8 @@ pub fn start(address: Ipv4Addr) -> anyhow::Result<()> {
             }
         }
     })?;
-    *CASTING.lock() = Some(Receiver { stopped, url: local });
+    *slot = Some(Receiver { stopped, url: local });
+    drop(slot);
     crate::events::refresh();
     Ok(())
 }

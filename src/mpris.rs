@@ -20,6 +20,7 @@ struct Shared {
 }
 
 type SharedRef = Arc<Mutex<Shared>>;
+type CmdSink = Arc<dyn Fn(Command) + Send + Sync>;
 
 enum Emit {
     Changed,
@@ -32,6 +33,7 @@ struct MprisHandle {
 }
 
 static HANDLE: OnceLock<MprisHandle> = OnceLock::new();
+static ART_LOCK: Mutex<()> = Mutex::new(());
 
 fn track_id(video: &str) -> OwnedObjectPath {
     let hex: String = video.bytes().map(|b| format!("{b:02x}")).collect();
@@ -43,13 +45,13 @@ fn owned<'a>(v: impl Into<Value<'a>>) -> Option<OwnedValue> {
 }
 
 struct Root {
-    send: mpsc::UnboundedSender<Command>,
+    send: CmdSink,
 }
 
 #[interface(name = "org.mpris.MediaPlayer2")]
 impl Root {
     fn raise(&self) {
-        let _ = self.send.unbounded_send(Command::Raise);
+        (self.send)(Command::Raise);
     }
 
     fn quit(&self) {}
@@ -92,7 +94,7 @@ impl Root {
 
 struct Player {
     shared: SharedRef,
-    send: mpsc::UnboundedSender<Command>,
+    send: CmdSink,
 }
 
 impl Player {
@@ -101,7 +103,7 @@ impl Player {
     }
 
     fn command(&self, command: Command) {
-        let _ = self.send.unbounded_send(command);
+        (self.send)(command);
     }
 }
 
@@ -251,7 +253,7 @@ impl Player {
 
 async fn serve(
     shared: SharedRef,
-    send: mpsc::UnboundedSender<Command>,
+    send: CmdSink,
     name: &str,
 ) -> zbus::Result<(Connection, InterfaceRef<Player>)> {
     let build = |name: String| {
@@ -298,18 +300,28 @@ fn art_dir() -> Option<PathBuf> {
 fn fetch_art(id: &str) -> Option<String> {
     let dir = art_dir()?;
     let bytes = crate::api::http::get_bytes(&media_session::thumbnail_url(id), &[]).ok()?;
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = ART_LOCK.lock();
     std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("{id}.jpg"));
+    let file_name = format!("{id}.jpg");
+    let path = dir.join(&file_name);
     std::fs::write(&path, bytes).ok()?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy() != file_name {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
     url::Url::from_file_path(&path).ok().map(String::from)
 }
 
 pub fn init() {
     let _ = HANDLE.get_or_init(|| {
         let shared = SharedRef::default();
-        let (send, mut received) = mpsc::unbounded();
         let (emit_send, mut to_emit) = mpsc::unbounded::<Emit>();
+        let send: CmdSink = Arc::new(|command| {
+            crate::events::emit(crate::events::AppEvent::Media(command));
+        });
 
         let bus_shared = shared.clone();
         let bus = move || {
@@ -334,14 +346,6 @@ pub fn init() {
         if let Err(e) = std::thread::Builder::new().name("mpris".into()).spawn(bus) {
             eprintln!("[mpris] {e}");
         }
-
-        let _ = std::thread::Builder::new().name("mpris-cmd".into()).spawn(move || {
-            futures::executor::block_on(async move {
-                while let Some(command) = received.next().await {
-                    crate::events::emit(crate::events::AppEvent::Media(command));
-                }
-            })
-        });
 
         MprisHandle { shared, emit_send }
     });
@@ -416,7 +420,10 @@ mod tests {
                 });
                 s.clock.set(42.0);
             }
-            let (send, mut received) = mpsc::unbounded();
+            let (tx, mut received) = mpsc::unbounded();
+            let send: CmdSink = Arc::new(move |cmd| {
+                let _ = tx.unbounded_send(cmd);
+            });
             let name = format!("{NAME}.test{}", std::process::id());
             let (_conn, player) = serve(shared.clone(), send, &name).await.unwrap();
 

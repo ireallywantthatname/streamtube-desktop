@@ -929,7 +929,6 @@ fn section_about(_st: &store::Settings, p: Pal) -> El {
         updater::Status::Checking => t("Checking for updates…").to_string(),
         updater::Status::UpToDate => t("You are running the latest version.").to_string(),
         updater::Status::Available(r) => tf!("Update available: {0}", r.tag),
-        updater::Status::Downloading(r, pct) => format!("{} ({}%)", r.tag, (pct * 100.0).round() as u32),
         updater::Status::Error(e) => e,
     };
 
