@@ -1,21 +1,21 @@
-use crate::api::auth;
+use crate::api::{auth, innertube, web};
 use crate::api::json::format_duration;
 use crate::api::services::compact_count;
 use crate::api::types::{ChatRole, Comment, Item};
-use crate::i18n::t;
+use crate::events::dispatch;
+use crate::i18n::{t, tf};
 use crate::player::view::player_view;
 use crate::store;
-use crate::ui::cards::compact_video_row;
+use crate::ui::cards::{compact_video_row, compact_video_row_with_press, playlist_card};
 use crate::ui::image_cache::url_pixels;
 use crate::ui::state::{AppState, CommentSort, Modal, WatchSidePanel};
 use crate::ui::{Pal, Route, icon, transcript_menu, widgets};
-use rune::{Color, Cursor, El, ScrollSpec, SurfaceFit, Tx, col, el, row, text, text_input};
+use rune::{Color, Cursor, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, text, text_input};
+use std::time::Instant;
 
 pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     let tab = s.tab();
     let tab_id = tab.id;
-    let watch = &tab.watch;
-    let pl = s.player();
     let settings = store::settings_snapshot();
 
     let side_w = if width >= 1060.0 { 390.0 } else { 0.0 };
@@ -59,7 +59,14 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                     .child(side),
             );
         } else {
-            page = page.child(col().w(width).padding(pad).gap(16.0).child(details).child(side));
+            page = page.child(
+                col()
+                    .w(width)
+                    .padding(pad)
+                    .gap(16.0)
+                    .child(details)
+                    .child(side),
+            );
         }
     } else if side_w > 0.0 {
         page = page.child(
@@ -67,13 +74,7 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                 .w(width)
                 .padding(pad)
                 .gap(pad)
-                .child(
-                    col()
-                        .w(main_w)
-                        .gap(14.0)
-                        .child(player_el)
-                        .child(details),
-                )
+                .child(col().w(main_w).gap(14.0).child(player_el).child(details))
                 .child(side),
         );
     } else {
@@ -88,7 +89,6 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         );
     }
 
-    let _ = (watch, pl);
     page
 }
 
@@ -97,12 +97,33 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
     let pl = s.player();
     let settings = store::settings_snapshot();
 
+    if let Some(err) = &watch.error {
+        if watch.info.is_none() {
+            let vid = watch.video_id.clone();
+            return col()
+                .w(width)
+                .py(24.0)
+                .gap(10.0)
+                .center()
+                .child(text(t("Couldn't load video details")).font(p.title()).color(p.text))
+                .child(text(err.as_str()).font(p.small()).color(p.danger))
+                .child(widgets::accent_btn(
+                    "w-retry",
+                    t("Retry"),
+                    p,
+                    move |s: &mut AppState, _| {
+                        s.load_watch(tab_id, vid.clone(), None, None);
+                    },
+                ));
+        }
+    }
+
     let title = watch
         .info
         .as_ref()
         .map(|i| i.title.as_str())
         .or_else(|| pl.video.as_ref().map(|v| v.title.as_str()))
-        .unwrap_or("");
+        .unwrap_or(if watch.loading { t("Loading…") } else { "" });
     let channel_name = watch
         .info
         .as_ref()
@@ -120,13 +141,21 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
         .as_ref()
         .and_then(|i| i.channel.avatar.clone())
         .or_else(|| pl.video.as_ref().and_then(|v| v.channel_avatar.clone()));
-    let subs_text = watch
-        .info
-        .as_ref()
-        .and_then(|i| i.channel.subscribers_text.as_deref())
-        .unwrap_or("");
+    let subs_text = if settings.hide_subscriber_counts {
+        ""
+    } else {
+        watch
+            .info
+            .as_ref()
+            .and_then(|i| i.channel.subscribers_text.as_deref())
+            .unwrap_or("")
+    };
 
-    let mut av = el().size(40.0, 40.0).radius(20.0).clip_rounded(20.0).fill(p.surface2);
+    let mut av = el()
+        .size(40.0, 40.0)
+        .radius(20.0)
+        .clip_rounded(20.0)
+        .fill(p.surface2);
     if let Some(url) = &channel_avatar {
         if let Some(px) = url_pixels(url) {
             av = av.pixels_fit(&px, SurfaceFit::Fill);
@@ -137,7 +166,7 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
     let ch_sub_id = channel_id.clone();
     let ch_sub_name = channel_name.to_string();
     let ch_sub_av = channel_avatar.clone();
-    let subscribed = watch.subscribed || store::is_subscribed(&channel_id);
+    let subscribed = !channel_id.is_empty() && s.cached_sub_ids.contains(&channel_id);
 
     let like_label = watch
         .info
@@ -180,18 +209,29 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
         .child(widgets::pill_btn(
             "w-like",
             like_label,
-            Some(if watch.liked == 1 { "thumbs-up-fill" } else { "thumbs-up" }),
+            Some(if watch.liked == 1 {
+                "thumbs-up-fill"
+            } else {
+                "thumbs-up"
+            }),
             watch.liked == 1,
             p,
             move |s: &mut AppState, _| {
+                if crate::incognito::active() {
+                    s.push_toast(t("Ratings are paused in Incognito"));
+                    return;
+                }
                 let next: i8 = if s.tab().watch.liked == 1 { 0 } else { 1 };
                 s.tab_mut().watch.liked = next as i32;
                 store::set_rating(&vid_like, next);
                 if auth::signed_in() {
                     let id = vid_like.clone();
-                    let kind = if next == 1 { "like" } else { "none" };
+                    let kind = if next == 1 { "like" } else { "removelike" };
                     std::thread::spawn(move || {
-                        let _ = auth::like(&id, kind);
+                        if let Err(e) = auth::like(&id, kind) {
+                            let msg = e.to_string();
+                            dispatch(move |state, _| state.push_toast(msg));
+                        }
                     });
                 }
             },
@@ -199,18 +239,29 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
         .child(widgets::pill_btn(
             "w-dislike",
             dislike_label,
-            Some(if watch.liked == -1 { "thumbs-down-fill" } else { "thumbs-down" }),
+            Some(if watch.liked == -1 {
+                "thumbs-down-fill"
+            } else {
+                "thumbs-down"
+            }),
             watch.liked == -1,
             p,
             move |s: &mut AppState, _| {
+                if crate::incognito::active() {
+                    s.push_toast(t("Ratings are paused in Incognito"));
+                    return;
+                }
                 let next: i8 = if s.tab().watch.liked == -1 { 0 } else { -1 };
                 s.tab_mut().watch.liked = next as i32;
                 store::set_rating(&vid_dis, next);
                 if auth::signed_in() {
                     let id = vid_dis.clone();
-                    let kind = if next == -1 { "dislike" } else { "none" };
+                    let kind = if next == -1 { "dislike" } else { "removelike" };
                     std::thread::spawn(move || {
-                        let _ = auth::like(&id, kind);
+                        if let Err(e) = auth::like(&id, kind) {
+                            let msg = e.to_string();
+                            dispatch(move |state, _| state.push_toast(msg));
+                        }
                     });
                 }
             },
@@ -246,7 +297,11 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
             false,
             p,
             move |s: &mut AppState, _| {
-                transcript_menu::open_picker(s, v_tr.clone(), tr_tracks.clone());
+                if tr_tracks.iter().any(|c| c.json3_url.is_some()) {
+                    transcript_menu::open_picker(s, v_tr.clone(), tr_tracks.clone());
+                } else {
+                    transcript_menu::open_for_video(s, v_tr.clone(), None);
+                }
             },
         ))
         .child(widgets::pill_btn(
@@ -256,7 +311,7 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
             false,
             p,
             move |s: &mut AppState, _| {
-                s.modal = Some(Modal::SaveToPlaylist(v_save.clone()));
+                s.open_save_to_playlist(v_save.clone());
             },
         ));
 
@@ -290,12 +345,20 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                 )
                 .child(widgets::pill_btn(
                     "w-sub",
-                    if subscribed { t("Subscribed") } else { t("Subscribe") },
+                    if subscribed {
+                        t("Subscribed")
+                    } else {
+                        t("Subscribe")
+                    },
                     Some(if subscribed { "bell" } else { "user-plus" }),
                     !subscribed,
                     p,
                     move |s: &mut AppState, _| {
                         if ch_sub_id.is_empty() {
+                            return;
+                        }
+                        if crate::incognito::active() {
+                            s.push_toast(t("Subscriptions are paused in Incognito"));
                             return;
                         }
                         let on = !store::is_subscribed(&ch_sub_id);
@@ -305,6 +368,7 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                             store::unsubscribe(&ch_sub_id);
                         }
                         s.tab_mut().watch.subscribed = on;
+                        s.refresh_store_caches();
                         if auth::signed_in() {
                             let id = ch_sub_id.clone();
                             std::thread::spawn(move || {
@@ -324,7 +388,14 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
 
     if !settings.hide_description {
         if let Some(info) = &watch.info {
-            let meta = format!("{}  ·  {}", info.views_text, info.date_text);
+            let mut meta_parts = Vec::new();
+            if !settings.hide_view_counts && !info.views_text.is_empty() {
+                meta_parts.push(info.views_text.as_str());
+            }
+            if !info.date_text.is_empty() {
+                meta_parts.push(info.date_text.as_str());
+            }
+            let meta = meta_parts.join("  ·  ");
             let desc_text = if watch.desc_expanded || info.description.len() <= 240 {
                 info.description.clone()
             } else {
@@ -343,6 +414,34 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                 .fill(p.surface)
                 .child(text(meta).font(p.body_bold()).color(p.text))
                 .child(text(desc_text).font(p.body()).color(p.text).wrap());
+            if watch.desc_expanded && !info.description_links.is_empty() {
+                let mut links_row = row().w_full().gap(6.0).flex_wrap();
+                for (li, dl) in info.description_links.iter().take(12).enumerate() {
+                    let u = dl.url.clone();
+                    let label = info
+                        .description
+                        .get(dl.range.clone())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&dl.url)
+                        .to_string();
+                    links_row = links_row.child(widgets::pill_btn(
+                        format!("w-dlink-{li}"),
+                        label,
+                        Some("external-link"),
+                        false,
+                        p,
+                        move |s: &mut AppState, tx: &mut Tx| {
+                            if let Some(route) = crate::ui::app::route_from_link(&u) {
+                                s.navigate(route, tx);
+                            } else {
+                                crate::ui::open_web(&u);
+                            }
+                        },
+                    ));
+                }
+                desc_box = desc_box.child(links_row);
+            }
             if info.description.len() > 240 {
                 desc_box = desc_box.child(
                     el().cursor(Cursor::Pointer)
@@ -350,25 +449,27 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                             s.tab_mut().watch.desc_expanded = !s.tab().watch.desc_expanded;
                         })
                         .child(
-                            text(if watch.desc_expanded { t("Show less") } else { t("Show more") })
-                                .font(p.body_bold())
-                                .color(p.text),
+                            text(if watch.desc_expanded {
+                                t("Show less")
+                            } else {
+                                t("Show more")
+                            })
+                            .font(p.body_bold())
+                            .color(p.text),
                         ),
                 );
             }
             if !pl.chapters.is_empty() && !settings.hide_chapters {
-                desc_box = desc_box.child(
-                    row().pt(4.0).child(widgets::pill_btn(
-                        "w-view-chapters",
-                        t("View all chapters"),
-                        Some("list-video"),
-                        watch.side_panel == WatchSidePanel::Chapters,
-                        p,
-                        |s: &mut AppState, _| {
-                            s.tab_mut().watch.side_panel = WatchSidePanel::Chapters;
-                        },
-                    )),
-                );
+                desc_box = desc_box.child(row().pt(4.0).child(widgets::pill_btn(
+                    "w-view-chapters",
+                    t("View all chapters"),
+                    Some("list-video"),
+                    watch.side_panel == WatchSidePanel::Chapters,
+                    p,
+                    |s: &mut AppState, _| {
+                        s.tab_mut().watch.side_panel = WatchSidePanel::Chapters;
+                    },
+                )));
             }
             sec = sec.child(desc_box);
         }
@@ -404,7 +505,13 @@ fn comments_section(s: &AppState, tab_id: u64, p: Pal) -> El {
                 p,
                 move |s: &mut AppState, _| {
                     s.tab_mut().watch.comment_sort = CommentSort::Top;
-                    if let Some(tok) = s.tab().watch.info.as_ref().and_then(|i| i.comments_sort.0.clone()) {
+                    let tok = s
+                        .tab()
+                        .watch
+                        .sort_top_token
+                        .clone()
+                        .or_else(|| s.tab().watch.info.as_ref().and_then(|i| i.comments_sort.0.clone()));
+                    if let Some(tok) = tok {
                         s.load_comments(tab_id, tok, true);
                     }
                 },
@@ -417,7 +524,13 @@ fn comments_section(s: &AppState, tab_id: u64, p: Pal) -> El {
                 p,
                 move |s: &mut AppState, _| {
                     s.tab_mut().watch.comment_sort = CommentSort::Newest;
-                    if let Some(tok) = s.tab().watch.info.as_ref().and_then(|i| i.comments_sort.1.clone()) {
+                    let tok = s
+                        .tab()
+                        .watch
+                        .sort_new_token
+                        .clone()
+                        .or_else(|| s.tab().watch.info.as_ref().and_then(|i| i.comments_sort.1.clone()));
+                    if let Some(tok) = tok {
                         s.load_comments(tab_id, tok, true);
                     }
                 },
@@ -440,53 +553,85 @@ fn comments_section(s: &AppState, tab_id: u64, p: Pal) -> El {
                     );
                 }
             }
+            if let Some(Some(more_tok)) = watch.replies_tokens.get(&comment.id).cloned() {
+                let cid = comment.id.clone();
+                box_col = box_col.child(el().pl(44.0).child(widgets::pill_btn(
+                    format!("rep-more-{cid}"),
+                    t("More replies"),
+                    None,
+                    false,
+                    p,
+                    move |s: &mut AppState, _| {
+                        s.load_comment_replies(tab_id, cid.clone(), more_tok.clone());
+                    },
+                )));
+            }
         }
     }
 
     if let Some(next_tok) = watch.comments_token.clone() {
-        box_col = box_col.child(
-            row().py(8.0).child(widgets::pill_btn(
-                "cm-more",
-                if watch.comments_loading { t("Loading…") } else { t("Load more comments") },
-                None,
-                false,
-                p,
-                move |s: &mut AppState, _| s.load_comments(tab_id, next_tok.clone(), false),
-            )),
-        );
+        box_col = box_col.child(row().py(8.0).child(widgets::pill_btn(
+            "cm-more",
+            if watch.comments_loading {
+                t("Loading…")
+            } else {
+                t("Load more comments")
+            },
+            None,
+            false,
+            p,
+            move |s: &mut AppState, _| s.load_comments(tab_id, next_tok.clone(), false),
+        )));
     }
 
     box_col
 }
 
 fn comment_row(s: &AppState, tab_id: u64, idx: usize, cm: &Comment, is_reply: bool, p: Pal) -> El {
-    let mut av = el().size(32.0, 32.0).radius(16.0).clip_rounded(16.0).fill(p.surface2);
+    let mut av = el()
+        .size(32.0, 32.0)
+        .radius(16.0)
+        .clip_rounded(16.0)
+        .fill(p.surface2);
     if let Some(url) = &cm.author_avatar {
         if let Some(px) = url_pixels(url) {
             av = av.pixels_fit(&px, SurfaceFit::Fill);
         }
     }
+    let mut author_row = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(cm.author.as_str())
+                .font(p.font(12.5, 600.0))
+                .color(if cm.is_creator { p.accent } else { p.text }),
+        );
+    if cm.is_verified {
+        author_row = author_row.child(icon("check", 12.0, p.text2));
+    }
+    if cm.is_pinned {
+        author_row = author_row.child(widgets::badge(t("Pinned"), p.surface2, p.text2, p));
+    }
+    if cm.hearted {
+        author_row = author_row.child(widgets::badge("♥", p.accent.alpha(0.2), p.accent, p));
+    }
+    author_row = author_row.child(text(cm.published.as_str()).font(p.caption()).color(p.text2));
+
     let mut body = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(4.0)
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(cm.author.as_str())
-                        .font(p.font(12.5, 600.0))
-                        .color(if cm.is_creator { p.accent } else { p.text }),
-                )
-                .child(text(cm.published.as_str()).font(p.caption()).color(p.text2)),
-        )
+        .child(author_row)
         .child(text(cm.text.as_str()).font(p.body()).color(p.text).wrap());
 
     if let Some((img_url, aspect_ratio)) = &cm.image {
         let w = 180.0;
         let h = (w / aspect_ratio.max(0.4)).clamp(48.0, 220.0);
-        let mut img_box = el().size(w, h).radius(8.0).clip_rounded(8.0).fill(p.surface);
+        let mut img_box = el()
+            .size(w, h)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .fill(p.surface);
         if let Some(px) = url_pixels(img_url) {
             img_box = img_box.pixels_fit(&px, SurfaceFit::Fit);
         }
@@ -539,6 +684,20 @@ fn comment_row(s: &AppState, tab_id: u64, idx: usize, cm: &Comment, is_reply: bo
         .child(body)
 }
 
+fn send_chat_message(s: &mut AppState, ch_id: String, vid_id: String) {
+    let msg = s.tab().watch.chat_draft.text.trim().to_string();
+    if msg.is_empty() || ch_id.is_empty() {
+        return;
+    }
+    s.tab_mut().watch.chat_draft = TextEdit::new("");
+    std::thread::spawn(move || {
+        if let Err(e) = auth::send_live_chat(&ch_id, &vid_id, &msg) {
+            let err = e.to_string();
+            dispatch(move |state, _| state.push_toast(err));
+        }
+    });
+}
+
 fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
     let watch = &s.tab().watch;
     let pl = s.player();
@@ -580,7 +739,9 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
         WatchSidePanel::Chapters => {
             for (i, ch) in pl.chapters.iter().enumerate() {
                 let start = ch.start;
-                let active = pl.current_chapter().is_some_and(|c| (c.start - start).abs() < 0.5);
+                let active = pl
+                    .current_chapter()
+                    .is_some_and(|c| (c.start - start).abs() < 0.5);
                 side = side.child(
                     row()
                         .key(format!("ch-{i}"))
@@ -604,6 +765,47 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
             }
         }
         WatchSidePanel::LiveChat => {
+            if let Some((top_tok, all_tok)) = watch.info.as_ref().and_then(|i| i.live_chat.clone()) {
+                let mut chat_hdr = row().w_full().gap(6.0).center_y();
+                let t1 = top_tok.clone();
+                chat_hdr = chat_hdr.child(widgets::pill_btn(
+                    "chat-top",
+                    t("Top chat"),
+                    None,
+                    !watch.chat_all,
+                    p,
+                    move |s: &mut AppState, _| {
+                        let w = &mut s.tab_mut().watch;
+                        w.chat_all = false;
+                        w.chat_messages.clear();
+                        w.chat_seen.clear();
+                        w.chat_token = Some(t1.clone());
+                        w.chat_next_poll = Some(Instant::now());
+                    },
+                ));
+                if !all_tok.is_empty() {
+                    let all_t = all_tok;
+                    chat_hdr = chat_hdr.child(widgets::pill_btn(
+                        "chat-all",
+                        t("Live chat"),
+                        None,
+                        watch.chat_all,
+                        p,
+                        move |s: &mut AppState, _| {
+                            let w = &mut s.tab_mut().watch;
+                            w.chat_all = true;
+                            w.chat_messages.clear();
+                            w.chat_seen.clear();
+                            w.chat_token = Some(all_t.clone());
+                            w.chat_next_poll = Some(Instant::now());
+                        },
+                    ));
+                }
+                side = side.child(chat_hdr);
+            }
+            if let Some(err) = &watch.chat_error {
+                side = side.child(text(err.as_str()).font(p.caption()).color(p.text2));
+            }
             let mut chat_list = col()
                 .key("live-chat-list")
                 .w_full()
@@ -620,23 +822,44 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                     ChatRole::Member => p.members,
                     ChatRole::Viewer => p.text2,
                 };
-                chat_list = chat_list.child(
-                    row()
-                        .key(format!("chat-{i}-{}", msg.id))
-                        .w_full()
-                        .gap(6.0)
-                        .child(text(msg.author.as_str()).font(p.font(12.0, 600.0)).color(author_color))
-                        .child(text(msg.text.as_str()).font(p.small()).color(p.text).wrap()),
-                );
+                let mut r = row().key(format!("chat-{i}-{}", msg.id)).w_full().gap(6.0);
+                if let Some(av_url) = &msg.author_photo {
+                    if let Some(px) = url_pixels(av_url) {
+                        r = r.child(
+                            el().size(20.0, 20.0)
+                                .radius(10.0)
+                                .clip_rounded(10.0)
+                                .pixels_fit(&px, SurfaceFit::Fill),
+                        );
+                    }
+                }
+                if let Some(amount) = &msg.paid {
+                    r = r.child(widgets::badge(
+                        amount.clone(),
+                        p.accent,
+                        Color::WHITE,
+                        p,
+                    ));
+                }
+                r = r
+                    .child(
+                        text(msg.author.as_str())
+                            .font(p.font(12.0, 600.0))
+                            .color(author_color),
+                    )
+                    .child(text(msg.text.as_str()).font(p.small()).color(p.text).wrap());
+                chat_list = chat_list.child(r);
             }
             side = side.child(chat_list);
-            if auth::signed_in() {
+            if auth::signed_in() || web::connected() {
                 let ch_id = watch
                     .info
                     .as_ref()
                     .map(|i| i.channel.id.clone())
                     .unwrap_or_default();
                 let vid_id = watch.video_id.clone();
+                let ch2 = ch_id.clone();
+                let vid2 = vid_id.clone();
                 side = side.child(
                     row()
                         .w_full()
@@ -648,23 +871,17 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                                 .grow(1.0)
                                 .single_line()
                                 .placeholder(t("Say something…"), p.text3)
-                                .on_edit(|s: &mut AppState| &mut s.tab_mut().watch.chat_draft),
+                                .on_edit(|s: &mut AppState| &mut s.tab_mut().watch.chat_draft)
+                                .on_submit(move |s: &mut AppState, _| {
+                                    send_chat_message(s, ch2.clone(), vid2.clone());
+                                }),
                         )
                         .child(widgets::accent_btn(
                             "chat-send",
                             t("Send"),
                             p,
                             move |s: &mut AppState, _| {
-                                let msg = s.tab().watch.chat_draft.text.trim().to_string();
-                                if msg.is_empty() || ch_id.is_empty() {
-                                    return;
-                                }
-                                s.tab_mut().watch.chat_draft = rune::TextEdit::new("");
-                                let c = ch_id.clone();
-                                let v = vid_id.clone();
-                                std::thread::spawn(move || {
-                                    let _ = auth::send_live_chat(&c, &v, &msg);
-                                });
+                                send_chat_message(s, ch_id.clone(), vid_id.clone());
                             },
                         )),
                 );
@@ -672,7 +889,28 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
         }
         WatchSidePanel::UpNext => {
             if !pl.queue.is_empty() {
-                let mut q_box = col()
+                let loop_on = pl.loop_queue;
+                let mut q_list = col()
+                    .key("w-queue-list")
+                    .w_full()
+                    .max_h(360.0)
+                    .gap(4.0)
+                    .scroll(ScrollSpec::default());
+                for (i, item) in pl.queue.iter().enumerate() {
+                    let active = pl.queue_pos == Some(i);
+                    let v_click = item.clone();
+                    q_list = q_list.child(compact_video_row_with_press(
+                        format!("wq-{i}-{}", item.id),
+                        item,
+                        active,
+                        p,
+                        move |s: &mut AppState, tx: &mut Tx| {
+                            s.player_mut().queue_pos = Some(i);
+                            s.open_video(v_click.clone(), None, None, tx);
+                        },
+                    ));
+                }
+                let q_box = col()
                     .w_full()
                     .padding(10.0)
                     .gap(6.0)
@@ -691,12 +929,47 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                             .child(
                                 row()
                                     .gap(4.0)
+                                    .child(
+                                        el().key("q-loop")
+                                            .role("button")
+                                            .label(t("Loop queue"))
+                                            .size(32.0, 32.0)
+                                            .radius(16.0)
+                                            .center()
+                                            .cursor(Cursor::Pointer)
+                                            .fill(if loop_on {
+                                                p.accent.alpha(0.2)
+                                            } else {
+                                                Color::TRANSPARENT
+                                            })
+                                            .hover(p.hover)
+                                            .on_press(|s: &mut AppState| {
+                                                let next = !s.player().loop_queue;
+                                                s.player_mut().loop_queue = next;
+                                            })
+                                            .child(icon(
+                                                "repeat",
+                                                16.0,
+                                                if loop_on { p.accent } else { p.text },
+                                            )),
+                                    )
                                     .child(widgets::icon_btn(
                                         "q-shuf",
                                         "shuffle",
                                         t("Shuffle"),
                                         p,
                                         |s: &mut AppState, _| s.player_mut().shuffle_queue(),
+                                    ))
+                                    .child(widgets::icon_btn(
+                                        "q-rm-watched",
+                                        "check",
+                                        t("Remove watched"),
+                                        p,
+                                        |s: &mut AppState, _| {
+                                            let watched = store::watched_ids();
+                                            let n = s.player_mut().remove_watched(&watched);
+                                            s.push_toast(tf!("Removed {0} watched videos", n));
+                                        },
                                     ))
                                     .child(widgets::icon_btn(
                                         "q-clr",
@@ -706,30 +979,64 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                                         |s: &mut AppState, _| s.player_mut().clear_queue(),
                                     )),
                             ),
-                    );
-                for (i, item) in pl.queue.iter().take(30).enumerate() {
-                    let active = pl.queue_pos == Some(i);
-                    q_box = q_box.child(compact_video_row(format!("wq-{i}-{}", item.id), item, active, p));
-                }
+                    )
+                    .child(q_list);
                 side = side.child(q_box);
             }
             if !settings.hide_related {
                 if let Some(info) = &watch.info {
                     for (i, item) in info.related.iter().enumerate() {
-                        if let Item::Video(v) = item {
-                            side = side.child(compact_video_row(
-                                format!("rel-{i}-{}", v.id),
-                                v,
-                                false,
-                                p,
-                            ));
+                        match item {
+                            Item::Video(v) if !store::is_filtered(v, &settings) => {
+                                side = side.child(compact_video_row(
+                                    format!("rel-{i}-{}", v.id),
+                                    v,
+                                    false,
+                                    p,
+                                ));
+                            }
+                            Item::Playlist(pl_item) => {
+                                side = side.child(playlist_card(
+                                    format!("rel-pl-{i}-{}", pl_item.id),
+                                    pl_item,
+                                    (width - 8.0).max(200.0),
+                                    p,
+                                ));
+                            }
+                            _ => {}
                         }
+                    }
+                    if let Some(rel_tok) = info.related_continuation.clone() {
+                        let serial = watch.serial;
+                        side = side.child(row().w_full().center().py(8.0).child(widgets::pill_btn(
+                            "rel-more",
+                            t("Load more"),
+                            None,
+                            false,
+                            p,
+                            move |_, _| {
+                                let tok = rel_tok.clone();
+                                std::thread::spawn(move || {
+                                    if let Ok(page) = innertube::related_continue(&tok) {
+                                        dispatch(move |state, _| {
+                                            if let Some(tab) = state.tab_by_id_mut(tab_id) {
+                                                if tab.watch.serial == serial {
+                                                    if let Some(inf) = &mut tab.watch.info {
+                                                        inf.related.extend(page.items);
+                                                        inf.related_continuation = page.continuation;
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            },
+                        )));
                     }
                 }
             }
         }
     }
 
-    let _ = tab_id;
     side
 }

@@ -15,21 +15,36 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
 }
 
 pub fn render_history(s: &AppState, width: f32, height: f32, p: Pal) -> El {
+    if crate::incognito::active() {
+        return col()
+            .key("history-scroll")
+            .size(width, height)
+            .padding(20.0)
+            .child(empty_state(
+                t("Incognito mode"),
+                t("Watch and search history are hidden while Incognito is active."),
+                p,
+            ));
+    }
+
     let settings = store::settings_snapshot();
-    let filter = s.tab().library.filter.text.clone();
-    let entries = store::history_list(&filter, 200);
+    let lib = &s.tab().library;
+    let filter = lib.filter.text.clone();
+    let limit = lib.history_limit.max(50);
+    let hist_tab = lib.history_tab;
 
     let header = row()
         .w_full()
-        .gap(12.0)
+        .gap(10.0)
+        .flex_wrap()
         .center_y()
         .child(text(t("Watch history")).font(p.h1()).color(p.text))
         .child(el().grow(1.0))
         .child(
-            text_input(&s.tab().library.filter, p.body())
+            text_input(&lib.filter, p.body())
                 .key("hist-filter")
                 .label(t("Search watch history"))
-                .w(240.0)
+                .w(220.0)
                 .h(34.0)
                 .px(12.0)
                 .radius(17.0)
@@ -42,14 +57,26 @@ pub fn render_history(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         )
         .child(pill_btn(
             "hist-pause",
-            if settings.history_enabled { t("Pause history") } else { t("Resume history") },
-            Some(if settings.history_enabled { "pause" } else { "play" }),
+            if settings.history_enabled {
+                t("Pause history")
+            } else {
+                t("Resume history")
+            },
+            Some(if settings.history_enabled {
+                "pause"
+            } else {
+                "play"
+            }),
             !settings.history_enabled,
             p,
             |s: &mut AppState, _| {
                 store::update_settings(|st| st.history_enabled = !st.history_enabled);
                 let on = store::settings_snapshot().history_enabled;
-                s.push_toast(if on { t("Watch history resumed") } else { t("Watch history paused") });
+                s.push_toast(if on {
+                    t("Watch history resumed")
+                } else {
+                    t("Watch history paused")
+                });
             },
         ))
         .child(pill_btn(
@@ -59,8 +86,33 @@ pub fn render_history(s: &AppState, width: f32, height: f32, p: Pal) -> El {
             false,
             p,
             |s: &mut AppState, _| {
-                s.modal = Some(Modal::ConfirmClearHistory);
+                if s.tab().library.history_tab == 1 {
+                    store::search_history_clear();
+                    s.push_toast(t("Search history cleared"));
+                } else {
+                    s.modal = Some(Modal::ConfirmClearHistory);
+                }
             },
+        ));
+
+    let tabs_bar = row()
+        .w_full()
+        .gap(8.0)
+        .child(pill_btn(
+            "htab-watch",
+            t("Watch history"),
+            None,
+            hist_tab == 0,
+            p,
+            |s: &mut AppState, _| s.tab_mut().library.history_tab = 0,
+        ))
+        .child(pill_btn(
+            "htab-searches",
+            t("Searches"),
+            None,
+            hist_tab == 1,
+            p,
+            |s: &mut AppState, _| s.tab_mut().library.history_tab = 1,
         ));
 
     let mut content = col()
@@ -69,9 +121,58 @@ pub fn render_history(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         .padding(20.0)
         .gap(16.0)
         .scroll(ScrollSpec::default())
-        .child(header);
+        .child(header)
+        .child(tabs_bar);
 
-    if entries.is_empty() {
+    if hist_tab == 1 {
+        let searches = store::search_history(&filter, 100);
+        if searches.is_empty() {
+            return content.child(empty_state(
+                t("No search history"),
+                t("Recent searches will appear here."),
+                p,
+            ));
+        }
+        let mut list = col().w_full().gap(6.0);
+        for (i, q) in searches.into_iter().enumerate() {
+            let q_open = q.clone();
+            let q_rm = q.clone();
+            list = list.child(
+                row()
+                    .key(format!("shist-{i}-{q}"))
+                    .w_full()
+                    .padding(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(10.0)
+                    .fill(p.surface)
+                    .hover(p.hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.navigate(Route::Search(q_open.clone()), tx);
+                    })
+                    .child(icon("search", 16.0, p.text2))
+                    .child(text(q).font(p.body()).color(p.text).grow(1.0).truncate())
+                    .child(icon_btn(
+                        format!("shist-rm-{i}"),
+                        "x",
+                        t("Remove"),
+                        p,
+                        move |s: &mut AppState, _| {
+                            store::search_history_remove(&q_rm);
+                            s.push_toast(t("Removed from search history"));
+                        },
+                    )),
+            );
+        }
+        return content.child(list);
+    }
+
+    let entries = store::history_list(&filter, limit + 1);
+    let has_more = entries.len() > limit;
+    let shown = &entries[..entries.len().min(limit)];
+
+    if shown.is_empty() {
         content = content.child(empty_state(
             t("No watch history"),
             t("Videos you watch will appear here."),
@@ -79,16 +180,24 @@ pub fn render_history(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         ));
     } else {
         let mut list = col().w_full().gap(6.0);
-        for (i, e) in entries.iter().enumerate() {
+        for (i, e) in shown.iter().enumerate() {
             let vid = e.video.id.clone();
-            let active = s.player().video.as_ref().map(|cur| cur.id == vid).unwrap_or(false);
+            let active = s
+                .player()
+                .video
+                .as_ref()
+                .map(|cur| cur.id == vid)
+                .unwrap_or(false);
             list = list.child(
                 row()
                     .key(format!("hist-row-{i}-{vid}"))
                     .w_full()
                     .gap(8.0)
                     .center_y()
-                    .child(compact_video_row(format!("hist-v-{i}-{vid}"), &e.video, active, p).grow(1.0))
+                    .child(
+                        compact_video_row(format!("hist-v-{i}-{vid}"), &e.video, active, p)
+                            .grow(1.0),
+                    )
                     .child(icon_btn(
                         format!("hist-rm-{i}-{vid}"),
                         "x",
@@ -96,22 +205,48 @@ pub fn render_history(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                         p,
                         move |s: &mut AppState, _| {
                             store::history_remove(&vid);
+                            s.refresh_store_caches();
                             s.push_toast(t("Removed from history"));
                         },
                     )),
             );
         }
         content = content.child(list);
+        if has_more {
+            content = content.child(row().w_full().center().py(8.0).child(pill_btn(
+                "hist-more",
+                t("Load more"),
+                None,
+                false,
+                p,
+                |s: &mut AppState, _| {
+                    s.tab_mut().library.history_limit += 50;
+                },
+            )));
+        }
     }
 
     content
 }
 
 pub fn render_library(s: &AppState, width: f32, height: f32, p: Pal) -> El {
+    if crate::incognito::active() {
+        return col()
+            .key("library-scroll")
+            .size(width, height)
+            .padding(20.0)
+            .child(empty_state(
+                t("Incognito mode"),
+                t("Library and playlists are hidden while Incognito is active."),
+                p,
+            ));
+    }
+
+    let tab_id = s.tab().id;
     let signed_in = auth::signed_in();
-    let local_playlists = store::playlists();
+    let local_playlists = &s.cached_playlists;
     let saved_playlists = store::saved_playlists();
-    let remote_playlists = &s.tab().library.remote_playlists;
+    let lib = &s.tab().library;
 
     let mut content = col()
         .key("library-scroll")
@@ -126,25 +261,48 @@ pub fn render_library(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         .center_y()
         .child(text(t("Library")).font(p.h1()).color(p.text))
         .child(el().grow(1.0))
-        .child(accent_btn("lib-new-pl", t("New playlist"), p, |s: &mut AppState, _| {
-            s.new_playlist_edit = rune::TextEdit::new("");
-            s.modal = Some(Modal::CreatePlaylist);
-        }));
+        .child(accent_btn(
+            "lib-new-pl",
+            t("New playlist"),
+            p,
+            |s: &mut AppState, _| {
+                s.new_playlist_edit = rune::TextEdit::new("");
+                s.modal = Some(Modal::CreatePlaylist);
+            },
+        ));
     content = content.child(header);
 
     if signed_in {
         let quick = row()
             .w_full()
             .gap(12.0)
-            .child(quick_tile("lib-wl", "clock", t("Watch later"), p, |s, tx| {
-                s.navigate(Route::Playlist("WL".into()), tx);
-            }))
-            .child(quick_tile("lib-ll", "thumbs-up", t("Liked videos"), p, |s, tx| {
-                s.navigate(Route::Playlist("LL".into()), tx);
-            }))
-            .child(quick_tile("lib-hist", "history", t("Watch history"), p, |s, tx| {
-                s.navigate(Route::History, tx);
-            }));
+            .child(quick_tile(
+                "lib-wl",
+                "clock",
+                t("Watch later"),
+                p,
+                |s, tx| {
+                    s.navigate(Route::Playlist("WL".into()), tx);
+                },
+            ))
+            .child(quick_tile(
+                "lib-ll",
+                "thumbs-up",
+                t("Liked videos"),
+                p,
+                |s, tx| {
+                    s.navigate(Route::Playlist("LL".into()), tx);
+                },
+            ))
+            .child(quick_tile(
+                "lib-hist",
+                "history",
+                t("Watch history"),
+                p,
+                |s, tx| {
+                    s.navigate(Route::History, tx);
+                },
+            ));
         content = content.child(quick);
     }
 
@@ -157,7 +315,7 @@ pub fn render_library(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         );
     } else {
         let mut grid = col().w_full().gap(8.0);
-        for pl in &local_playlists {
+        for pl in local_playlists {
             let pid = pl.id;
             grid = grid.child(
                 row()
@@ -179,16 +337,43 @@ pub fn render_library(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                             .grow(1.0)
                             .gap(2.0)
                             .child(text(pl.name.as_str()).font(p.body_bold()).color(p.text))
-                            .child(text(tf!("{0} videos", pl.count)).font(p.small()).color(p.text2)),
+                            .child(
+                                text(tf!("{0} videos", pl.count))
+                                    .font(p.small())
+                                    .color(p.text2),
+                            ),
                     ),
             );
         }
         content = content.child(grid);
     }
 
-    if !remote_playlists.is_empty() {
+    if signed_in {
         content = content.child(text(t("YouTube playlists")).font(p.h2()).color(p.text));
-        content = content.child(playlist_grid("yt-pl", remote_playlists, width, p));
+        if lib.remote_loading {
+            content = content.child(
+                text(t("Loading YouTube playlists…"))
+                    .font(p.body())
+                    .color(p.text2),
+            );
+        } else if let Some(err) = &lib.remote_error {
+            content = content.child(
+                row()
+                    .gap(10.0)
+                    .center_y()
+                    .child(text(err.as_str()).font(p.small()).color(p.danger))
+                    .child(pill_btn(
+                        "lib-yt-retry",
+                        t("Retry"),
+                        None,
+                        false,
+                        p,
+                        move |s: &mut AppState, _| s.load_library_remote(tab_id),
+                    )),
+            );
+        } else if !lib.remote_playlists.is_empty() {
+            content = content.child(playlist_grid("yt-pl", &lib.remote_playlists, width, p));
+        }
     }
 
     if !saved_playlists.is_empty() {
@@ -222,10 +407,16 @@ fn quick_tile(
         .child(text(label).font(p.body_bold()).color(p.text))
 }
 
-fn playlist_grid(prefix: &str, items: &[crate::api::types::PlaylistItem], avail_w: f32, p: Pal) -> El {
+fn playlist_grid(
+    prefix: &str,
+    items: &[crate::api::types::PlaylistItem],
+    avail_w: f32,
+    p: Pal,
+) -> El {
     let cols = ((avail_w - 40.0) / 280.0).floor().clamp(1.0, 5.0) as usize;
     let gap = 16.0;
-    let card_w = ((avail_w - 40.0 - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(200.0);
+    let card_w =
+        ((avail_w - 40.0 - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(200.0);
     let mut wrap = col().w_full().gap(16.0);
     let mut idx = 0;
     while idx < items.len() {

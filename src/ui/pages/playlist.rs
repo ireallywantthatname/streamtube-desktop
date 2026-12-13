@@ -1,18 +1,39 @@
-use super::super::cards::compact_video_row;
-use super::super::state::AppState;
+use super::super::cards::compact_video_row_with_press;
+use super::super::state::{AppState, Modal};
 use super::super::widgets::{accent_btn, empty_state, icon_btn, pill_btn};
-use super::super::{Pal, Route};
-use crate::api::innertube;
+use super::super::Pal;
+use crate::api::{auth, innertube};
 use crate::downloads;
 use crate::events::dispatch;
 use crate::i18n::{t, tf};
 use crate::store;
 use rune::{El, ScrollSpec, Tx, col, row, text};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+
+fn fisher_yates_shuffle<T>(items: &mut [T]) {
+    if items.len() < 2 {
+        return;
+    }
+    let mut state = RandomState::new().build_hasher();
+    state.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1),
+    );
+    for i in (1..items.len()).rev() {
+        state.write_usize(i);
+        let j = (state.finish() as usize) % (i + 1);
+        items.swap(i, j);
+    }
+}
 
 pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     let tab = s.tab();
     let tab_id = tab.id;
     let pl = &tab.playlist;
+    let remote_pl_id = pl.key.strip_prefix("yt:").map(str::to_string);
 
     let mut content = col()
         .key("playlist-scroll")
@@ -26,7 +47,21 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     }
 
     if let Some(err) = &pl.error {
-        return content.child(empty_state(t("Couldn't load playlist"), err, p));
+        let retry_id = remote_pl_id.clone();
+        return content.child(
+            col()
+                .w_full()
+                .py(40.0)
+                .gap(12.0)
+                .center()
+                .child(text(t("Couldn't load playlist")).font(p.title()).color(p.text))
+                .child(text(err.as_str()).font(p.body()).color(p.danger))
+                .child(accent_btn("pl-retry", t("Retry"), p, move |s: &mut AppState, _| {
+                    if let Some(id) = &retry_id {
+                        s.load_remote_playlist(tab_id, id.clone());
+                    }
+                })),
+        );
     }
 
     let mut meta = vec![tf!("{0} videos", pl.videos.len())];
@@ -40,48 +75,139 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     let videos_shuf = pl.videos.clone();
     let videos_dl = pl.videos.clone();
     let local_id = pl.local_id;
+    let is_protected = local_id.is_some_and(|lid| {
+        s.cached_playlists
+            .iter()
+            .find(|lp| lp.id == lid)
+            .is_some_and(|lp| lp.protected)
+    });
+    let pl_id_play = remote_pl_id.clone();
+    let pl_id_shuf = remote_pl_id.clone();
 
-    let mut actions = row().gap(8.0).center_y();
+    let mut actions = row().gap(8.0).flex_wrap().center_y();
     if !pl.videos.is_empty() {
         actions = actions
-            .child(accent_btn("pl-play-all", t("Play all"), p, move |s: &mut AppState, tx: &mut Tx| {
-                if let Some(first) = videos_all.first().cloned() {
-                    s.player_mut().set_queue(videos_all.clone(), 0);
-                    s.open_video(first, None, None, tx);
-                }
-            }))
-            .child(pill_btn("pl-shuffle", t("Shuffle"), Some("shuffle"), false, p, move |s: &mut AppState, tx: &mut Tx| {
-                if !videos_shuf.is_empty() {
-                    let mut list = videos_shuf.clone();
-                    let seed = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.subsec_nanos() as usize)
-                        .unwrap_or(1);
-                    let first_idx = seed % list.len();
-                    list.swap(0, first_idx);
-                    let first = list[0].clone();
-                    s.player_mut().set_queue(list, 0);
-                    s.open_video(first, None, None, tx);
-                }
-            }))
-            .child(pill_btn("pl-dl-all", t("Download all"), Some("download"), false, p, move |_, _| {
-                downloads::start_many(videos_dl.clone());
-            }));
+            .child(accent_btn(
+                "pl-play-all",
+                t("Play all"),
+                p,
+                move |s: &mut AppState, tx: &mut Tx| {
+                    if let Some(first) = videos_all.first().cloned() {
+                        s.player_mut().set_queue(videos_all.clone(), 0);
+                        s.open_video(first, pl_id_play.clone(), None, tx);
+                    }
+                },
+            ))
+            .child(pill_btn(
+                "pl-shuffle",
+                t("Shuffle"),
+                Some("shuffle"),
+                false,
+                p,
+                move |s: &mut AppState, tx: &mut Tx| {
+                    if !videos_shuf.is_empty() {
+                        let mut list = videos_shuf.clone();
+                        fisher_yates_shuffle(&mut list);
+                        let first = list[0].clone();
+                        s.player_mut().set_queue(list, 0);
+                        s.open_video(first, pl_id_shuf.clone(), None, tx);
+                    }
+                },
+            ))
+            .child(pill_btn(
+                "pl-dl-all",
+                t("Download all"),
+                Some("download"),
+                false,
+                p,
+                move |_, _| {
+                    downloads::start_many(videos_dl.clone());
+                },
+            ));
+    }
+
+    if let Some(rpl_id) = &remote_pl_id {
+        if rpl_id == "WL" && auth::signed_in() && !pl.videos.is_empty() {
+            let wl_vids = pl.videos.clone();
+            actions = actions.child(pill_btn(
+                "pl-rm-watched",
+                t("Remove watched"),
+                Some("check"),
+                false,
+                p,
+                move |s: &mut AppState, _| {
+                    let watched = store::watched_ids();
+                    let ids: Vec<String> = wl_vids
+                        .iter()
+                        .filter(|v| watched.contains(&v.id))
+                        .map(|v| v.id.clone())
+                        .collect();
+                    if ids.is_empty() {
+                        s.push_toast(t("No watched videos in Watch Later"));
+                        return;
+                    }
+                    let count = ids.len();
+                    std::thread::spawn(move || {
+                        let res = auth::remove_many_from_playlist("WL", &ids);
+                        dispatch(move |state, _| match res {
+                            Ok(()) => {
+                                state.push_toast(tf!("Removed {0} watched videos", count));
+                                state.load_remote_playlist(tab_id, "WL".into());
+                            }
+                            Err(e) => state.push_toast(e.to_string()),
+                        });
+                    });
+                },
+            ));
+        }
+        if rpl_id != "WL" && rpl_id != "LL" {
+            let saved = store::is_playlist_saved(rpl_id);
+            let item = crate::api::types::PlaylistItem {
+                id: rpl_id.clone(),
+                title: pl.title.clone(),
+                channel_name: pl.author.clone(),
+                channel_id: None,
+                video_count_text: Some(tf!("{0} videos", pl.videos.len())),
+                thumbnail: pl.videos.first().map(|v| v.thumbnail.clone()),
+                first_video_id: pl.videos.first().map(|v| v.id.clone()),
+            };
+            actions = actions.child(pill_btn(
+                "pl-save-bm",
+                if saved { t("Saved") } else { t("Save playlist") },
+                Some("bookmark-plus"),
+                saved,
+                p,
+                move |s: &mut AppState, _| {
+                    let next = !store::is_playlist_saved(&item.id);
+                    store::save_playlist(&item, next);
+                    s.refresh_store_caches();
+                    s.push_toast(if next {
+                        t("Playlist saved")
+                    } else {
+                        t("Removed from saved playlists")
+                    });
+                },
+            ));
+        }
     }
 
     if let Some(lid) = local_id {
-        actions = actions.child(pill_btn(
-            "pl-delete-local",
-            t("Delete playlist"),
-            Some("trash-2"),
-            false,
-            p,
-            move |s: &mut AppState, tx: &mut Tx| {
-                store::playlist_delete(lid);
-                s.push_toast(t("Playlist deleted"));
-                s.navigate(Route::Library, tx);
-            },
-        ));
+        if !is_protected {
+            let del_name = pl.title.clone();
+            actions = actions.child(pill_btn(
+                "pl-delete-local",
+                t("Delete playlist"),
+                Some("trash-2"),
+                false,
+                p,
+                move |s: &mut AppState, _| {
+                    s.modal = Some(Modal::ConfirmDeletePlaylist {
+                        id: lid,
+                        name: del_name.clone(),
+                    });
+                },
+            ));
+        }
     }
 
     let mut header = col()
@@ -102,24 +228,71 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     content = content.child(header);
 
     if pl.videos.is_empty() {
-        content = content.child(empty_state(t("Empty playlist"), t("No videos in this playlist yet."), p));
+        content = content.child(empty_state(
+            t("Empty playlist"),
+            t("No videos in this playlist yet."),
+            p,
+        ));
     } else {
         let mut list = col().w_full().gap(6.0);
+        let total = pl.videos.len();
         for (i, v) in pl.videos.iter().enumerate() {
             let vid = v.id.clone();
-            let active = s.player().video.as_ref().map(|cur| cur.id == v.id).unwrap_or(false);
+            let vid_up = v.id.clone();
+            let vid_dn = v.id.clone();
+            let v_click = v.clone();
+            let queue_all = pl.videos.clone();
+            let rpl_click = remote_pl_id.clone();
+            let active = s
+                .player()
+                .video
+                .as_ref()
+                .map(|cur| cur.id == v.id)
+                .unwrap_or(false);
             let mut item_row = row()
                 .key(format!("pl-row-{i}-{}", v.id))
                 .w_full()
                 .gap(10.0)
                 .center_y()
+                .child(text(format!("{}", i + 1)).font(p.small()).color(p.text2))
                 .child(
-                    text(format!("{}", i + 1))
-                        .font(p.small())
-                        .color(p.text2),
-                )
-                .child(compact_video_row(format!("pl-v-{i}-{}", v.id), v, active, p).grow(1.0));
+                    compact_video_row_with_press(
+                        format!("pl-v-{i}-{}", v.id),
+                        v,
+                        active,
+                        p,
+                        move |s: &mut AppState, tx: &mut Tx| {
+                            s.player_mut().set_queue(queue_all.clone(), i);
+                            s.open_video(v_click.clone(), rpl_click.clone(), None, tx);
+                        },
+                    )
+                    .grow(1.0),
+                );
             if let Some(lid) = local_id {
+                if i > 0 {
+                    item_row = item_row.child(icon_btn(
+                        format!("pl-up-{i}-{}", v.id),
+                        "arrow-up",
+                        t("Move up"),
+                        p,
+                        move |s: &mut AppState, _| {
+                            store::playlist_move(lid, &vid_up, -1);
+                            s.load_local_playlist(tab_id, lid);
+                        },
+                    ));
+                }
+                if i + 1 < total {
+                    item_row = item_row.child(icon_btn(
+                        format!("pl-dn-{i}-{}", v.id),
+                        "arrow-down",
+                        t("Move down"),
+                        p,
+                        move |s: &mut AppState, _| {
+                            store::playlist_move(lid, &vid_dn, 1);
+                            s.load_local_playlist(tab_id, lid);
+                        },
+                    ));
+                }
                 item_row = item_row.child(icon_btn(
                     format!("pl-rm-{i}-{}", v.id),
                     "x",
@@ -127,6 +300,7 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                     p,
                     move |s: &mut AppState, _| {
                         store::playlist_remove(lid, &vid);
+                        s.refresh_store_caches();
                         s.load_local_playlist(tab_id, lid);
                     },
                 ));
@@ -139,10 +313,15 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     if let Some(cont) = pl.continuation.clone() {
         let serial = pl.serial;
         let loading = pl.loading;
+        let authed = pl.authed;
         content = content.child(
             row().w_full().center().py(10.0).child(pill_btn(
                 "pl-more",
-                if loading { t("Loading…") } else { t("Load more") },
+                if loading {
+                    t("Loading…")
+                } else {
+                    t("Load more")
+                },
                 None,
                 false,
                 p,
@@ -153,18 +332,17 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                     s.tab_mut().playlist.loading = true;
                     let tok = cont.clone();
                     std::thread::spawn(move || {
-                        let res = innertube::browse_continue(&tok);
+                        let res = innertube::playlist_continue(&tok, authed);
                         dispatch(move |state, _| {
                             if let Some(tab) = state.tab_by_id_mut(tab_id) {
                                 if tab.playlist.serial == serial {
                                     tab.playlist.loading = false;
-                                    if let Ok(np) = res {
-                                        for item in np.items {
-                                            if let crate::api::types::Item::Video(v) = item {
-                                                tab.playlist.videos.push(v);
-                                            }
-                                        }
-                                        tab.playlist.continuation = np.continuation;
+                                    if let Ok((vids, next)) = res {
+                                        innertube::append_unique_videos(
+                                            &mut tab.playlist.videos,
+                                            vids,
+                                        );
+                                        tab.playlist.continuation = next;
                                     }
                                 }
                             }

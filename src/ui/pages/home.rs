@@ -12,6 +12,7 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     let tab_id = tab.id;
     let route = tab.route();
     let is_home = route == Route::Home;
+    let settings = store::settings_snapshot();
 
     let mut page = col()
         .key("home-page")
@@ -21,10 +22,17 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         .scroll(ScrollSpec::default());
 
     if is_home {
-        let mut chips = row().key("home-chips").w_full().gap(8.0);
+        let mut chips = row()
+            .key("home-chips")
+            .w_full()
+            .gap(8.0)
+            .scroll_x()
+            .scroll_x_wheel(true);
         let mut labels: Vec<String> = vec![t("All").into(), t("Recently uploaded").into()];
-        for (name, _) in innertube::EXPLORE {
-            labels.push(t(name).into());
+        if !settings.hide_explore {
+            for (name, _) in innertube::EXPLORE {
+                labels.push(t(name).into());
+            }
         }
         for (idx, lbl) in labels.into_iter().enumerate() {
             let active = tab.home.chip == idx;
@@ -46,6 +54,7 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     }
 
     if let Some(err) = &tab.home.error {
+        let retry_route = route.clone();
         page = page.child(
             col()
                 .key("home-error")
@@ -58,9 +67,12 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                     "home-retry",
                     t("Retry"),
                     p,
-                    move |s: &mut AppState, _| {
-                        let chip = s.tab().home.chip;
-                        s.load_home(tab_id, chip);
+                    move |s: &mut AppState, _| match retry_route {
+                        Route::Explore(idx) => s.load_explore(tab_id, idx),
+                        _ => {
+                            let chip = s.tab().home.chip;
+                            s.load_home(tab_id, chip);
+                        }
                     },
                 )),
         );
@@ -72,18 +84,18 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     }
 
     if tab.home.items.is_empty() {
+        let subtitle = if crate::incognito::active() {
+            t("Incognito mode hides personalized recommendations. Use Search or Explore to browse.")
+        } else {
+            t("Watch a few videos, search, or subscribe to channels to fill your Home feed.")
+        };
         return page.child(
-            widgets::empty_state(
-                t("Nothing here yet"),
-                t("Watch a few videos, search, or subscribe to channels to fill your Home feed."),
-                p,
-            )
-            .key("home-empty"),
+            widgets::empty_state(t("Nothing here yet"), subtitle, p).key("home-empty"),
         );
     }
 
     let inner_w = (width - 40.0).max(300.0);
-    let configured = store::settings_snapshot().grid_columns as usize;
+    let configured = settings.grid_columns as usize;
     let cols = if configured > 0 {
         configured.clamp(1, 6)
     } else {
@@ -137,14 +149,23 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
 
     if tab.home.continuation.is_some() {
         page = page.child(
-            row().key("home-more-wrap").w_full().py(12.0).center().child(widgets::pill_btn(
-                "home-more",
-                if tab.home.loading { t("Loading…") } else { t("Load more") },
-                None,
-                false,
-                p,
-                move |s: &mut AppState, _| s.load_home_more(tab_id),
-            )),
+            row()
+                .key("home-more-wrap")
+                .w_full()
+                .py(12.0)
+                .center()
+                .child(widgets::pill_btn(
+                    "home-more",
+                    if tab.home.loading {
+                        t("Loading…")
+                    } else {
+                        t("Load more")
+                    },
+                    None,
+                    false,
+                    p,
+                    move |s: &mut AppState, _| s.load_home_more(tab_id),
+                )),
         );
     }
 

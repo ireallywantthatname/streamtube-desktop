@@ -1368,9 +1368,13 @@ pub fn playlist_rename(id: i64, name: &str) {
 
 pub fn playlist_delete(id: i64) {
     let conn = db().lock();
-    let _ = conn.execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id]);
-    let _ = conn.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id]);
-    bump_generation();
+    let deleted = conn
+        .execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id])
+        .unwrap_or(0);
+    if deleted > 0 {
+        let _ = conn.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id]);
+        bump_generation();
+    }
 }
 
 pub fn playlist_items(id: i64) -> Vec<VideoItem> {
