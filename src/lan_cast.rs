@@ -68,7 +68,7 @@ pub fn start(address: Ipv4Addr) -> anyhow::Result<()> {
                 Ok((stream, _)) => {
                     let pending = in_flight.clone();
                     let _ = reply(stream, &secret, |route| {
-                        let prev = pending.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        let prev = pending.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                             (n < MAX_PENDING_CASTS).then_some(n + 1)
                         });
                         if prev.is_err() {

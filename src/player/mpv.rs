@@ -68,7 +68,6 @@ struct mpv_event_end_file {
 
 const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_FLAG: c_int = 3;
-const MPV_FORMAT_INT64: c_int = 4;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 const MPV_FORMAT_NODE: c_int = 6;
 const MPV_FORMAT_NODE_ARRAY: c_int = 7;

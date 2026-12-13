@@ -159,7 +159,11 @@ fn section_general(st: &store::Settings, p: Pal) -> El {
             },
         ));
     }
-    c = c.child(setting_block(t("Interface language"), lang_chips, p));
+    c = c.child(setting_block(
+        &format!("{} ({})", t("Interface language"), st.app_language.code()),
+        lang_chips,
+        p,
+    ));
 
     let mut reg_chips = row().w_full().gap(6.0).flex_wrap();
     for (code, name) in locale::REGIONS.iter().take(16) {
@@ -861,6 +865,7 @@ fn section_sponsorblock(s: &AppState, st: &store::Settings, p: Pal) -> El {
                                     "{} segments · {} saved",
                                     info.segments, saved
                                 ));
+                                state.sb_user_info = Some(info);
                             }
                             Err(e) => state.push_toast(e.to_string()),
                         });
@@ -868,6 +873,35 @@ fn section_sponsorblock(s: &AppState, st: &store::Settings, p: Pal) -> El {
                 },
             )),
     );
+
+    if let Some(info) = &s.sb_user_info {
+        let name = if info.user_name.is_empty() {
+            t("Anonymous contributor").to_string()
+        } else if info.vip {
+            format!("{} (VIP)", info.user_name)
+        } else {
+            info.user_name.clone()
+        };
+        let saved = services::format_saved_minutes(info.minutes_saved);
+        c = c.child(
+            col()
+                .w_full()
+                .padding(12.0)
+                .gap(4.0)
+                .radius(10.0)
+                .fill(p.surface)
+                .child(text(name).font(p.body_bold()).color(p.text))
+                .child(
+                    text(format!(
+                        "{} segments · {} views · {} saved · rep {:.1} · {} warnings",
+                        info.segments, info.views, saved, info.reputation, info.warnings
+                    ))
+                    .font(p.small())
+                    .color(p.text2)
+                    .wrap(),
+                ),
+        );
+    }
 
     c
 }

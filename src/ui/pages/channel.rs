@@ -197,13 +197,16 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     let search_info = page.info.clone();
     let mut tabs_row = row().w_full().gap(8.0).pb(6.0).flex_wrap().center_y();
     for (idx, t_item) in page.tabs.iter().enumerate() {
-        let wanted = WANTED_TABS
-            .iter()
-            .any(|w| w.eq_ignore_ascii_case(&t_item.title));
+        let wanted = WANTED_TABS.iter().any(|w| {
+            w.eq_ignore_ascii_case(&t_item.title) || w.eq_ignore_ascii_case(&t_item.kind)
+        });
         if !wanted {
             continue;
         }
-        if settings.hide_shorts && t_item.title.eq_ignore_ascii_case("Shorts") {
+        if settings.hide_shorts
+            && (t_item.title.eq_ignore_ascii_case("Shorts")
+                || t_item.kind.eq_ignore_ascii_case("shorts"))
+        {
             continue;
         }
         let cid = page.info.id.clone();

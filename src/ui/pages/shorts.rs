@@ -290,7 +290,7 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
             "download",
             t("Download"),
             p,
-            move |s: &mut AppState, _| s.modal = Some(Modal::Download(v_dl.clone())),
+            move |s: &mut AppState, _| crate::ui::cards::open_download_modal(s, v_dl.clone()),
         ))
         .child(widgets::icon_btn(
             "sh-watch",

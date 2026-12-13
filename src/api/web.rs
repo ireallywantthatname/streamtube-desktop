@@ -703,8 +703,6 @@ fn read_signed_in_profile(exe: &std::path::Path, profile: &std::path::Path, canc
 
 #[cfg(test)]
 mod sign_in_cookie_tests {
-    use std::path::Path;
-
     #[test]
     fn needs_login_info_and_both_session_cookies() {
         let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();

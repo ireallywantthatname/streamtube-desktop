@@ -43,7 +43,12 @@ pub fn player_view(s: &AppState, width: f32, height: f32, p: Pal, compact: bool)
     let pl = s.player();
     pl.update_render_size(width, height, s.scale_factor);
     let settings = store::settings_snapshot();
-    let mode = aspect::Mode::parse(&settings.aspect_mode);
+    let parsed_mode = aspect::Mode::parse(&settings.aspect_mode);
+    let mode = if compact {
+        parsed_mode.without_zoom()
+    } else {
+        parsed_mode
+    };
     let frame = pl.render_frame_size();
     let video = (pl.video_size.0 as f32, pl.video_size.1 as f32);
     let (region, fit_mode) = aspect::resolve(mode, frame, video, pl.auto_crop.trim);
@@ -152,7 +157,9 @@ pub fn player_view(s: &AppState, width: f32, height: f32, p: Pal, compact: bool)
         stage = stage.child(annotations_overlay(s, pic_rect, p));
     }
 
-    if !compact && !pl.endscreen.is_empty() {
+    let has_endscreen = !pl.endscreen.is_empty()
+        || pl.streams.as_ref().is_some_and(|st| !st.endscreen.is_empty());
+    if !compact && has_endscreen {
         if let Some(layer) = endscreen_overlay(s, pic_rect, p) {
             stage = stage.child(layer);
         }
@@ -426,8 +433,14 @@ fn annotations_overlay(s: &AppState, rect: (f32, f32, f32, f32), p: Pal) -> El {
 fn endscreen_overlay(s: &AppState, rect: (f32, f32, f32, f32), p: Pal) -> Option<El> {
     let pl = s.player();
     let t_now = pl.time;
-    let visible: Vec<_> = pl
-        .endscreen
+    let items = if !pl.endscreen.is_empty() {
+        &pl.endscreen[..]
+    } else if let Some(st) = &pl.streams {
+        &st.endscreen[..]
+    } else {
+        &[]
+    };
+    let visible: Vec<_> = items
         .iter()
         .enumerate()
         .filter(|(_, c)| {
@@ -574,7 +587,6 @@ fn controls_bar(s: &AppState, width: f32, height: f32, p: Pal, compact: bool) ->
                         s.player_mut().seek_to_mode(target, false);
                         s.bump_controls();
                     }
-                    _ => {}
                 }
             }
         })
@@ -791,7 +803,6 @@ fn controls_bar(s: &AppState, width: f32, height: f32, p: Pal, compact: bool) ->
             match d.phase {
                 Phase::Down | Phase::Move => s.player_mut().set_volume_live(v),
                 Phase::Up => s.player_mut().set_volume(v),
-                _ => {}
             }
         })
         .child(

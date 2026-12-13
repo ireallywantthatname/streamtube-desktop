@@ -1446,7 +1446,11 @@ impl Player {
 
     pub fn stop(&mut self) {
         self.save_progress(true);
-        self.finish_playback_history();
+        if self.error.is_some() || self.time < 5.0 {
+            self.abandon_playback_history();
+        } else {
+            self.finish_playback_history();
+        }
         self.load_serial += 1;
         if let Some(m) = &self.mpv {
             let _ = m.command(&["stop"]);

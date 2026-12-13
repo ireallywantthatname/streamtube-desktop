@@ -3,6 +3,7 @@ use super::super::state::{AppState, Modal};
 use super::super::widgets::{accent_btn, empty_state, icon_btn, pill_btn};
 use super::super::{Pal, Route, icon};
 use crate::api::auth;
+use crate::api::history::Account as HistoryAccount;
 use crate::i18n::{t, tf};
 use crate::store;
 use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text, text_input};
@@ -27,11 +28,13 @@ pub fn render_history(s: &AppState, width: f32, height: f32, p: Pal) -> El {
             ));
     }
 
+    let tab_id = s.tab().id;
     let settings = store::settings_snapshot();
     let lib = &s.tab().library;
     let filter = lib.filter.text.clone();
     let limit = lib.history_limit.max(50);
     let hist_tab = lib.history_tab;
+    let has_remote_hist = HistoryAccount::current().is_some();
 
     let header = row()
         .w_full()
@@ -95,7 +98,7 @@ pub fn render_history(s: &AppState, width: f32, height: f32, p: Pal) -> El {
             },
         ));
 
-    let tabs_bar = row()
+    let mut tabs_bar = row()
         .w_full()
         .gap(8.0)
         .child(pill_btn(
@@ -114,6 +117,34 @@ pub fn render_history(s: &AppState, width: f32, height: f32, p: Pal) -> El {
             p,
             |s: &mut AppState, _| s.tab_mut().library.history_tab = 1,
         ));
+    if has_remote_hist {
+        tabs_bar = tabs_bar
+            .child(pill_btn(
+                "htab-yt",
+                t("YouTube history"),
+                None,
+                hist_tab == 2,
+                p,
+                move |s: &mut AppState, _| {
+                    s.tab_mut().library.history_tab = 2;
+                    if s.tab().library.remote_history.is_empty() {
+                        s.load_remote_history(tab_id, false);
+                    }
+                },
+            ))
+            .child(pill_btn(
+                "htab-sync",
+                if s.history_sync_in_flight {
+                    t("Syncing…")
+                } else {
+                    t("Sync now")
+                },
+                Some("refresh-cw"),
+                false,
+                p,
+                |s: &mut AppState, _| s.sync_account_history(true),
+            ));
+    }
 
     let mut content = col()
         .key("history-scroll")
@@ -123,6 +154,82 @@ pub fn render_history(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         .scroll(ScrollSpec::default())
         .child(header)
         .child(tabs_bar);
+
+    if hist_tab == 2 && has_remote_hist {
+        if let Some(err) = &lib.remote_history_error {
+            return content.child(
+                col()
+                    .w_full()
+                    .py(24.0)
+                    .gap(10.0)
+                    .center()
+                    .child(text(err.as_str()).font(p.body()).color(p.danger))
+                    .child(accent_btn(
+                        "yt-hist-retry",
+                        t("Retry"),
+                        p,
+                        move |s: &mut AppState, _| s.load_remote_history(tab_id, false),
+                    )),
+            );
+        }
+        if lib.remote_history_loading && lib.remote_history.is_empty() {
+            return content.child(empty_state(t("Loading YouTube history…"), "", p));
+        }
+        if lib.remote_history.is_empty() {
+            return content.child(empty_state(
+                t("No YouTube history"),
+                t("Videos watched on your YouTube account will appear here."),
+                p,
+            ));
+        }
+        let mut list = col().w_full().gap(6.0);
+        for (i, entry) in lib.remote_history.iter().enumerate() {
+            let vid = entry.video.id.clone();
+            let active = s
+                .player()
+                .video
+                .as_ref()
+                .map(|cur| cur.id == vid)
+                .unwrap_or(false);
+            let mut r = row()
+                .key(format!("ythist-row-{i}-{vid}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    compact_video_row(format!("ythist-v-{i}-{vid}"), &entry.video, active, p)
+                        .grow(1.0),
+                );
+            if let Some(tok) = entry.removal_token.clone() {
+                r = r.child(icon_btn(
+                    format!("ythist-rm-{i}-{vid}"),
+                    "x",
+                    t("Remove from YouTube history"),
+                    p,
+                    move |s: &mut AppState, _| {
+                        s.remove_remote_history(tab_id, vid.clone(), tok.clone());
+                    },
+                ));
+            }
+            list = list.child(r);
+        }
+        content = content.child(list);
+        if lib.remote_history_cont.is_some() {
+            content = content.child(row().w_full().center().py(8.0).child(pill_btn(
+                "ythist-more",
+                if lib.remote_history_loading {
+                    t("Loading…")
+                } else {
+                    t("Load more")
+                },
+                None,
+                false,
+                p,
+                move |s: &mut AppState, _| s.load_remote_history(tab_id, true),
+            )));
+        }
+        return content;
+    }
 
     if hist_tab == 1 {
         let searches = store::search_history(&filter, 100);

@@ -133,6 +133,7 @@ pub fn setup(s: &mut AppState, waker: Waker) {
     crate::updater::check_on_startup();
     s.refresh_store_caches();
     s.refresh_tool_caches();
+    s.sync_account_history(true);
     s.ensure_current_route_loaded();
 }
 
@@ -221,6 +222,15 @@ pub fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
 
     s.refresh_store_caches();
     s.refresh_tool_caches();
+
+    if !s.history_sync_in_flight && !crate::incognito::active() {
+        let should_sync = s
+            .history_sync_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(300));
+        if should_sync {
+            s.sync_account_history(false);
+        }
+    }
 
     let now = Instant::now();
     if let Some(due) = s.search_suggest_due {
@@ -1159,6 +1169,11 @@ fn top_bar(s: &AppState, vw: f32, p: Pal) -> El {
                 .on_press(|s: &mut AppState| {
                     let next = !crate::incognito::active();
                     crate::incognito::set(next);
+                    if next {
+                        for p in s.all_players_mut() {
+                            p.abandon_playback_history();
+                        }
+                    }
                     s.after_account_change();
                     s.push_toast(if next {
                         t("Incognito on")
@@ -1178,6 +1193,29 @@ fn top_bar(s: &AppState, vw: f32, p: Pal) -> El {
 
     if dl_active > 0 {
         right = right.child(widgets::badge(dl_active.to_string(), p.accent, Color::WHITE, p));
+    }
+
+    if let Some(acc) = auth::account() {
+        let label = acc.name;
+        let has_other = !auth::other_accounts().is_empty();
+        right = right.child(widgets::pill_btn(
+            "tb-account",
+            label,
+            Some("circle-user"),
+            false,
+            p,
+            move |s: &mut AppState, tx: &mut Tx| {
+                if has_other {
+                    if let Some(next_acc) = auth::switch_to(0) {
+                        s.after_account_change();
+                        s.push_toast(crate::i18n::tf!("Switched to {0}", next_acc.name));
+                        return;
+                    }
+                }
+                s.settings_section = super::state::SettingsSection::Account;
+                s.navigate(Route::Settings, tx);
+            },
+        ));
     }
 
     right = right.child(widgets::icon_btn(
@@ -1608,7 +1646,7 @@ fn context_menu_overlay(s: &AppState, ctx: &ContextMenu, vw: f32, vh: f32, p: Pa
             },
         ));
         rows.push(ctx_row("ctx-dl", t("Download"), p, move |s, _| {
-            s.modal = Some(Modal::Download(v_dl.clone()));
+            super::cards::open_download_modal(s, v_dl.clone());
             s.context_menu = None;
         }));
         rows.push(ctx_row(

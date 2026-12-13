@@ -107,7 +107,13 @@ pub fn video_card(key: String, video: &VideoItem, width: f32, p: Pal, s: &AppSta
         .fill(p.surface);
 
     if previewing {
-        thumb = thumb.native_surface(&s.preview.surface, SurfaceFit::Fill);
+        let preview_w = width.max(1.0);
+        thumb = thumb
+            .native_surface(&s.preview.surface, SurfaceFit::Fill)
+            .on_pointer_move_local(move |s: &mut AppState, ev, _| {
+                let frac = (ev.x / preview_w).clamp(0.0, 1.0) as f64;
+                s.preview.seek_fraction(frac);
+            });
     } else if let Some(px) = url_pixels(&thumb_url) {
         thumb = thumb.pixels_fit(&px, SurfaceFit::Fill);
     }

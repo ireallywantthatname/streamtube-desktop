@@ -1,8 +1,9 @@
 use super::Route;
 use super::history::NavHistory;
 use crate::api::auth::{self, DeviceCode};
-use crate::api::innertube::{self, SearchFilter};
-use crate::api::services::Votes;
+use crate::api::history::{Account as HistoryAccount, Entry as HistoryEntry};
+use crate::api::innertube::{self, PlaylistPager, SearchFilter};
+use crate::api::services::{SbUserInfo, Votes};
 use crate::api::types::*;
 use crate::downloads::transcript::Choice;
 use crate::events::dispatch;
@@ -120,7 +121,8 @@ pub struct WatchData {
     pub comment_sort: CommentSort,
     pub sort_top_token: Option<String>,
     pub sort_new_token: Option<String>,
-    pub sort_timed_token: Option<String>,
+    pub comment_create_params: Option<String>,
+    pub comment_account: Option<Arc<()>>,
     pub comments: Vec<Comment>,
     pub comments_token: Option<String>,
     pub comments_loading: bool,
@@ -130,6 +132,8 @@ pub struct WatchData {
     pub replies_tokens: HashMap<String, Option<String>>,
     pub replies_open: HashSet<String>,
     pub comment_draft: TextEdit,
+    pub reply_target: Option<(String, String)>,
+    pub reply_draft: TextEdit,
     pub chat_messages: Vec<ChatMessage>,
     pub chat_seen: HashSet<String>,
     pub chat_token: Option<String>,
@@ -155,7 +159,8 @@ impl Default for WatchData {
             comment_sort: CommentSort::Top,
             sort_top_token: None,
             sort_new_token: None,
-            sort_timed_token: None,
+            comment_create_params: None,
+            comment_account: None,
             comments: Vec::new(),
             comments_token: None,
             comments_loading: false,
@@ -165,6 +170,8 @@ impl Default for WatchData {
             replies_tokens: HashMap::new(),
             replies_open: HashSet::new(),
             comment_draft: TextEdit::new(""),
+            reply_target: None,
+            reply_draft: TextEdit::new(""),
             chat_messages: Vec::new(),
             chat_seen: HashSet::new(),
             chat_token: None,
@@ -243,9 +250,11 @@ pub struct PlaylistData {
     pub description: Option<String>,
     pub author: Option<String>,
     pub videos: Vec<VideoItem>,
-    pub continuation: Option<String>,
+    pub pager: Option<PlaylistPager>,
     pub authed: bool,
     pub local_id: Option<i64>,
+    pub renaming: bool,
+    pub rename_edit: TextEdit,
     pub loading: bool,
     pub error: Option<String>,
     pub serial: u64,
@@ -255,6 +264,10 @@ pub struct LibraryData {
     pub filter: TextEdit,
     pub history_limit: usize,
     pub history_tab: u8,
+    pub remote_history: Vec<HistoryEntry>,
+    pub remote_history_cont: Option<String>,
+    pub remote_history_loading: bool,
+    pub remote_history_error: Option<String>,
     pub remote_playlists: Vec<PlaylistItem>,
     pub remote_loaded: bool,
     pub remote_loading: bool,
@@ -267,6 +280,10 @@ impl Default for LibraryData {
             filter: TextEdit::new(""),
             history_limit: 50,
             history_tab: 0,
+            remote_history: Vec::new(),
+            remote_history_cont: None,
+            remote_history_loading: false,
+            remote_history_error: None,
             remote_playlists: Vec::new(),
             remote_loaded: false,
             remote_loading: false,
@@ -386,6 +403,10 @@ pub struct AppState {
     pub save_remote_playlists: Vec<PlaylistItem>,
     pub save_remote_contains: HashMap<String, bool>,
     pub save_remote_video: String,
+    pub history_sync_at: Option<Instant>,
+    pub history_sync_in_flight: bool,
+    pub history_account_key: u64,
+    pub sb_user_info: Option<SbUserInfo>,
 }
 
 impl AppState {
@@ -480,6 +501,10 @@ impl AppState {
             save_remote_playlists: Vec::new(),
             save_remote_contains: HashMap::new(),
             save_remote_video: String::new(),
+            history_sync_at: None,
+            history_sync_in_flight: false,
+            history_account_key: 0,
+            sb_user_info: None,
         };
         state.refresh_store_caches();
         state
@@ -563,8 +588,110 @@ impl AppState {
             tab.library.remote_loaded = false;
             tab.library.remote_playlists.clear();
             tab.library.remote_error = None;
+            tab.library.remote_history.clear();
+            tab.library.remote_history_cont = None;
+            tab.library.remote_history_error = None;
         }
+        self.history_sync_at = None;
+        self.sync_account_history(true);
         self.ensure_current_route_loaded();
+    }
+
+    pub fn sync_account_history(&mut self, include_older: bool) {
+        if self.history_sync_in_flight || crate::incognito::active() {
+            return;
+        }
+        let Some(account) = HistoryAccount::current() else {
+            return;
+        };
+        let Some(rev) = store::history_recording_revision() else {
+            return;
+        };
+        let key = account.key();
+        self.history_sync_in_flight = true;
+        self.history_account_key = key;
+        self.history_sync_at = Some(Instant::now());
+        let protected = self.player().video.as_ref().map(|v| v.id.clone());
+        std::thread::spawn(move || {
+            let res = account.sync(protected.as_deref(), include_older, rev);
+            dispatch(move |state, _| {
+                state.history_sync_in_flight = false;
+                if let Ok(page) = res {
+                    state.refresh_store_caches();
+                    if state.tab().library.remote_history.is_empty() {
+                        state.tab_mut().library.remote_history = page.entries;
+                        state.tab_mut().library.remote_history_cont = page.continuation;
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn load_remote_history(&mut self, tab_id: u64, more: bool) {
+        if crate::incognito::active() {
+            return;
+        }
+        let Some(account) = HistoryAccount::current() else {
+            return;
+        };
+        let cont = {
+            let Some(tab) = self.tab_by_id_mut(tab_id) else {
+                return;
+            };
+            if tab.library.remote_history_loading {
+                return;
+            }
+            tab.library.remote_history_loading = true;
+            tab.library.remote_history_error = None;
+            if more {
+                tab.library.remote_history_cont.clone()
+            } else {
+                None
+            }
+        };
+        std::thread::spawn(move || {
+            let res = account.page(cont.as_deref());
+            dispatch(move |state, _| {
+                if let Some(tab) = state.tab_by_id_mut(tab_id) {
+                    tab.library.remote_history_loading = false;
+                    match res {
+                        Ok(page) => {
+                            if more {
+                                tab.library.remote_history.extend(page.entries);
+                            } else {
+                                tab.library.remote_history = page.entries;
+                            }
+                            tab.library.remote_history_cont = page.continuation;
+                        }
+                        Err(e) => {
+                            tab.library.remote_history_error =
+                                Some(super::friendly_error(&e.to_string()));
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn remove_remote_history(&mut self, tab_id: u64, video_id: String, token: String) {
+        let Some(account) = HistoryAccount::current() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let res = account.remove(&video_id, &token);
+            dispatch(move |state, _| match res {
+                Ok(()) => {
+                    if let Some(tab) = state.tab_by_id_mut(tab_id) {
+                        tab.library
+                            .remote_history
+                            .retain(|e| e.video.id != video_id);
+                    }
+                    state.refresh_store_caches();
+                    state.push_toast(t("Removed from YouTube history"));
+                }
+                Err(e) => state.push_toast(e.to_string()),
+            });
+        });
     }
 
     pub fn tab(&self) -> &TabState {
@@ -1273,6 +1400,7 @@ impl AppState {
                             v.channel_id = Some(info.channel.id.clone());
                             v.channel_avatar = info.channel.avatar.clone();
                             v.is_live = info.is_live;
+                            store::history_fill_details(v);
                             p.chapters = if info.chapters.is_empty() {
                                 innertube::chapters_from_description(&info.description)
                             } else {
@@ -1368,6 +1496,12 @@ impl AppState {
                             }
                             if page.sort_new_token.is_some() {
                                 tab.watch.sort_new_token = page.sort_new_token;
+                            }
+                            if page.create_params.is_some() {
+                                tab.watch.comment_create_params = page.create_params;
+                            }
+                            if page.account.is_some() {
+                                tab.watch.comment_account = page.account;
                             }
                             if replace {
                                 tab.watch.comments = page.comments;
@@ -1816,7 +1950,10 @@ impl AppState {
                                 tab.playlist.description = p.description;
                                 tab.playlist.author = p.info.channel_name;
                                 tab.playlist.videos = p.videos;
-                                tab.playlist.continuation = p.continuation;
+                                tab.playlist.pager = Some(PlaylistPager::new(
+                                    p.continuation,
+                                    innertube::MAX_PLAYLIST_PAGES,
+                                ));
                             }
                             Err(e) => {
                                 tab.playlist.error = Some(super::friendly_error(&e.to_string()))
@@ -1840,13 +1977,15 @@ impl AppState {
             tab.title = name.clone();
             tab.playlist = PlaylistData {
                 key: format!("local:{playlist_id}"),
-                title: name,
+                title: name.clone(),
                 description: None,
                 author: None,
                 videos,
-                continuation: None,
+                pager: None,
                 authed: false,
                 local_id: Some(playlist_id),
+                renaming: false,
+                rename_edit: TextEdit::new(&name),
                 loading: false,
                 error: None,
                 serial: tab.playlist.serial + 1,
@@ -1945,7 +2084,16 @@ impl AppState {
                 dispatch(move |state, _| {
                     state.modal = Some(Modal::AuthDevice(dc));
                 });
+                let deadline = Instant::now() + Duration::from_secs(dc_poll.expires_in.max(60));
                 loop {
+                    if Instant::now() >= deadline {
+                        dispatch(|state, _| {
+                            state.auth_polling = false;
+                            state.modal = None;
+                            state.push_toast(t("Sign-in code expired"));
+                        });
+                        break;
+                    }
                     let wait = dc_poll.interval.max(5);
                     for _ in 0..(wait * 2) {
                         if cancel.load(Ordering::SeqCst) {

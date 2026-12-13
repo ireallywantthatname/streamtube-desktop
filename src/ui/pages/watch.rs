@@ -1,12 +1,14 @@
 use crate::api::{auth, innertube, web};
-use crate::api::json::format_duration;
+use crate::api::json::{compact_number, format_duration, parse_count};
 use crate::api::services::compact_count;
 use crate::api::types::{ChatRole, Comment, Item};
 use crate::events::dispatch;
 use crate::i18n::{t, tf};
 use crate::player::view::player_view;
 use crate::store;
-use crate::ui::cards::{compact_video_row, compact_video_row_with_press, playlist_card};
+use crate::ui::cards::{
+    compact_video_row, compact_video_row_with_press, open_download_modal, playlist_card,
+};
 use crate::ui::image_cache::url_pixels;
 use crate::ui::state::{AppState, CommentSort, Modal, WatchSidePanel};
 use crate::ui::{Pal, Route, icon, transcript_menu, widgets};
@@ -287,7 +289,7 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
             false,
             p,
             move |s: &mut AppState, _| {
-                s.modal = Some(Modal::Download(v_dl.clone()));
+                open_download_modal(s, v_dl.clone());
             },
         ))
         .child(widgets::pill_btn(
@@ -472,6 +474,21 @@ fn details_section(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                 )));
             }
             sec = sec.child(desc_box);
+        } else if let Some(stream_desc) = pl
+            .streams
+            .as_ref()
+            .map(|st| st.description.as_str())
+            .filter(|d| !d.is_empty())
+        {
+            sec = sec.child(
+                col()
+                    .key("w-desc-fallback")
+                    .w_full()
+                    .padding(14.0)
+                    .radius(12.0)
+                    .fill(p.surface)
+                    .child(text(stream_desc).font(p.body()).color(p.text2).wrap()),
+            );
         }
     }
 
@@ -534,15 +551,79 @@ fn comments_section(s: &AppState, tab_id: u64, p: Pal) -> El {
                         s.load_comments(tab_id, tok, true);
                     }
                 },
+            ))
+            .child(widgets::pill_btn(
+                "cs-timed",
+                t("Timed"),
+                None,
+                watch.comment_sort == CommentSort::Timed,
+                p,
+                |s: &mut AppState, _| {
+                    s.tab_mut().watch.comment_sort = CommentSort::Timed;
+                },
             )),
     );
+
+    if let (Some(create_params), Some(account)) = (
+        watch.comment_create_params.clone(),
+        watch
+            .comment_account
+            .clone()
+            .filter(|acc| web::is_current_session(acc)),
+    ) {
+        let p2 = create_params.clone();
+        let a2 = account.clone();
+        box_col = box_col.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    text_input(&watch.comment_draft, p.body())
+                        .key("cm-draft")
+                        .label(t("Add a comment"))
+                        .grow(1.0)
+                        .h(36.0)
+                        .px(12.0)
+                        .radius(8.0)
+                        .fill(p.surface)
+                        .border(1.0, p.border)
+                        .color(p.text)
+                        .single_line()
+                        .placeholder(t("Add a comment…"), p.text3)
+                        .on_edit(|s: &mut AppState| &mut s.tab_mut().watch.comment_draft)
+                        .on_submit(move |s: &mut AppState, _| {
+                            submit_comment(s, tab_id, a2.clone(), p2.clone());
+                        }),
+                )
+                .child(widgets::accent_btn(
+                    "cm-post",
+                    t("Comment"),
+                    p,
+                    move |s: &mut AppState, _| {
+                        submit_comment(s, tab_id, account.clone(), create_params.clone());
+                    },
+                )),
+        );
+    }
 
     if watch.comments_loading && watch.comments.is_empty() {
         box_col = box_col.child(text(t("Loading comments…")).font(p.body()).color(p.text2));
         return box_col;
     }
 
-    for (i, comment) in watch.comments.iter().enumerate() {
+    let ordered: Vec<&Comment> = if watch.comment_sort == CommentSort::Timed {
+        let mut timed: Vec<(u64, &Comment)> = watch
+            .comments
+            .iter()
+            .filter_map(|c| first_timestamp_secs(&c.text).map(|t| (t, c)))
+            .collect();
+        timed.sort_by_key(|(t, _)| *t);
+        timed.into_iter().map(|(_, c)| c).collect()
+    } else {
+        watch.comments.iter().collect()
+    };
+
+    for (i, comment) in ordered.into_iter().enumerate() {
         box_col = box_col.child(comment_row(s, tab_id, i, comment, false, p));
         if watch.replies_open.contains(&comment.id) {
             if let Some(reps) = watch.replies.get(&comment.id) {
@@ -598,14 +679,19 @@ fn comment_row(s: &AppState, tab_id: u64, idx: usize, cm: &Comment, is_reply: bo
             av = av.pixels_fit(&px, SurfaceFit::Fill);
         }
     }
-    let mut author_row = row()
-        .gap(6.0)
-        .center_y()
-        .child(
-            text(cm.author.as_str())
-                .font(p.font(12.5, 600.0))
-                .color(if cm.is_creator { p.accent } else { p.text }),
-        );
+    let mut author_el = el().child(
+        text(cm.author.as_str())
+            .font(p.font(12.5, 600.0))
+            .color(if cm.is_creator { p.accent } else { p.text }),
+    );
+    if let Some(aid) = cm.author_id.clone().filter(|id| !id.is_empty()) {
+        author_el = author_el
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.navigate(Route::Channel(aid.clone()), tx);
+            });
+    }
+    let mut author_row = row().gap(6.0).center_y().child(author_el);
     if cm.is_verified {
         author_row = author_row.child(icon("check", 12.0, p.text2));
     }
@@ -638,14 +724,98 @@ fn comment_row(s: &AppState, tab_id: u64, idx: usize, cm: &Comment, is_reply: bo
         body = body.child(img_box);
     }
 
+    if !cm.emojis.is_empty() {
+        let mut em_row = row().gap(4.0).flex_wrap().center_y();
+        for (ei, (_code, url)) in cm.emojis.iter().take(12).enumerate() {
+            if let Some(px) = url_pixels(url) {
+                em_row = em_row.child(
+                    el().key(format!("cm-em-{idx}-{ei}"))
+                        .size(18.0, 18.0)
+                        .pixels_fit(&px, SurfaceFit::Fit),
+                );
+            }
+        }
+        body = body.child(em_row);
+    }
+
     let mut meta = row().gap(12.0).center_y();
-    if !cm.likes.is_empty() {
+    let active_account = s
+        .tab()
+        .watch
+        .comment_account
+        .clone()
+        .filter(|acc| web::is_current_session(acc));
+    let can_react = active_account.is_some()
+        && (!cm.actions.like.is_empty() || !cm.actions.unlike.is_empty());
+    if can_react {
+        let cid_react = cm.id.clone();
+        let like_acts = cm.actions.like.clone();
+        let unlike_acts = cm.actions.unlike.clone();
+        let liked = cm.actions.liked;
+        let acc_react = active_account.clone().unwrap();
+        meta = meta.child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState| {
+                    let target_liked = !liked;
+                    let actions = if target_liked {
+                        like_acts.clone()
+                    } else {
+                        unlike_acts.clone()
+                    };
+                    if actions.is_empty() {
+                        return;
+                    }
+                    toggle_comment_like_local(s, &cid_react, target_liked);
+                    let acc = acc_react.clone();
+                    let cid_err = cid_react.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = innertube::react_to_comment(&acc, &actions) {
+                            let err = e.to_string();
+                            dispatch(move |state, _| {
+                                toggle_comment_like_local(state, &cid_err, !target_liked);
+                                state.push_toast(err);
+                            });
+                        }
+                    });
+                })
+                .child(icon(
+                    if liked { "thumbs-up-fill" } else { "thumbs-up" },
+                    13.0,
+                    if liked { p.accent } else { p.text2 },
+                ))
+                .child(
+                    text(cm.likes.as_str())
+                        .font(p.caption())
+                        .color(if liked { p.accent } else { p.text2 }),
+                ),
+        );
+    } else if !cm.likes.is_empty() {
         meta = meta.child(
             row()
                 .gap(4.0)
                 .center_y()
                 .child(icon("thumbs-up", 13.0, p.text2))
                 .child(text(cm.likes.as_str()).font(p.caption()).color(p.text2)),
+        );
+    }
+    if let (Some(reply_params), Some(_)) = (cm.actions.reply.clone(), active_account.as_ref()) {
+        let cid_rep = cm.id.clone();
+        meta = meta.child(
+            el().cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState| {
+                    let cur = s.tab().watch.reply_target.as_ref().map(|(id, _)| id.as_str());
+                    if cur == Some(cid_rep.as_str()) {
+                        s.tab_mut().watch.reply_target = None;
+                    } else {
+                        s.tab_mut().watch.reply_target =
+                            Some((cid_rep.clone(), reply_params.clone()));
+                        s.tab_mut().watch.reply_draft = TextEdit::new("");
+                    }
+                })
+                .child(text(t("Reply")).font(p.caption()).color(p.text2)),
         );
     }
     if !is_reply {
@@ -675,6 +845,46 @@ fn comment_row(s: &AppState, tab_id: u64, idx: usize, cm: &Comment, is_reply: bo
         }
     }
     body = body.child(meta);
+    if let Some((target_id, params)) = s.tab().watch.reply_target.clone() {
+        if target_id == cm.id {
+            if let Some(acc) = active_account {
+                let p2 = params.clone();
+                let a2 = acc.clone();
+                body = body.child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .pt(4.0)
+                        .child(
+                            text_input(&s.tab().watch.reply_draft, p.small())
+                                .key(format!("rep-draft-{}", cm.id))
+                                .label(t("Reply"))
+                                .grow(1.0)
+                                .h(32.0)
+                                .px(10.0)
+                                .radius(8.0)
+                                .fill(p.surface)
+                                .border(1.0, p.border)
+                                .color(p.text)
+                                .single_line()
+                                .placeholder(t("Write a reply…"), p.text3)
+                                .on_edit(|s: &mut AppState| &mut s.tab_mut().watch.reply_draft)
+                                .on_submit(move |s: &mut AppState, _| {
+                                    submit_reply(s, a2.clone(), p2.clone());
+                                }),
+                        )
+                        .child(widgets::accent_btn(
+                            format!("rep-send-{}", cm.id),
+                            t("Reply"),
+                            p,
+                            move |s: &mut AppState, _| {
+                                submit_reply(s, acc.clone(), params.clone());
+                            },
+                        )),
+                );
+            }
+        }
+    }
 
     row()
         .key(format!("cm-{}-{idx}-{}", is_reply as u8, cm.id))
@@ -742,18 +952,29 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                 let active = pl
                     .current_chapter()
                     .is_some_and(|c| (c.start - start).abs() < 0.5);
+                let mut ch_row = row()
+                    .key(format!("ch-{i}"))
+                    .w_full()
+                    .padding(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(10.0)
+                    .fill(if active { p.surface2 } else { p.surface })
+                    .hover(p.hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut AppState| s.player_mut().seek_to(start));
+                if let Some(thumb) = &ch.thumbnail {
+                    if let Some(px) = url_pixels(thumb) {
+                        ch_row = ch_row.child(
+                            el().size(64.0, 36.0)
+                                .radius(6.0)
+                                .clip_rounded(6.0)
+                                .pixels_fit(&px, SurfaceFit::Fill),
+                        );
+                    }
+                }
                 side = side.child(
-                    row()
-                        .key(format!("ch-{i}"))
-                        .w_full()
-                        .padding(10.0)
-                        .gap(10.0)
-                        .center_y()
-                        .radius(10.0)
-                        .fill(if active { p.surface2 } else { p.surface })
-                        .hover(p.hover)
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut AppState| s.player_mut().seek_to(start))
+                    ch_row
                         .child(widgets::badge(
                             format_duration(start as u64),
                             p.accent.alpha(0.2),
@@ -841,13 +1062,15 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                         p,
                     ));
                 }
-                r = r
-                    .child(
-                        text(msg.author.as_str())
-                            .font(p.font(12.0, 600.0))
-                            .color(author_color),
-                    )
-                    .child(text(msg.text.as_str()).font(p.small()).color(p.text).wrap());
+                r = r.child(
+                    text(msg.author.as_str())
+                        .font(p.font(12.0, 600.0))
+                        .color(author_color),
+                );
+                if msg.verified {
+                    r = r.child(icon("check", 12.0, p.text2));
+                }
+                r = r.child(text(msg.text.as_str()).font(p.small()).color(p.text).wrap());
                 chat_list = chat_list.child(r);
             }
             side = side.child(chat_list);
@@ -910,6 +1133,14 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                         },
                     ));
                 }
+                let queue_title = watch
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.playlist.as_ref())
+                    .map(|pl_info| pl_info.title.as_str())
+                    .filter(|t| !t.is_empty())
+                    .map(|t_str| format!("{t_str} ({})", pl.queue.len()))
+                    .unwrap_or_else(|| format!("{} ({})", t("Queue"), pl.queue.len()));
                 let q_box = col()
                     .w_full()
                     .padding(10.0)
@@ -922,9 +1153,11 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
                             .justify_between()
                             .center_y()
                             .child(
-                                text(format!("{} ({})", t("Queue"), pl.queue.len()))
+                                text(queue_title)
                                     .font(p.body_bold())
-                                    .color(p.text),
+                                    .color(p.text)
+                                    .truncate()
+                                    .shrink(),
                             )
                             .child(
                                 row()
@@ -1039,4 +1272,88 @@ fn side_panel_view(s: &AppState, tab_id: u64, width: f32, p: Pal) -> El {
     }
 
     side
+}
+
+fn submit_comment(s: &mut AppState, tab_id: u64, account: std::sync::Arc<()>, params: String) {
+    let body = s.tab().watch.comment_draft.text.trim().to_string();
+    if body.is_empty() {
+        return;
+    }
+    s.tab_mut().watch.comment_draft = TextEdit::new("");
+    std::thread::spawn(move || {
+        let res = innertube::post_comment(&account, &params, &body);
+        dispatch(move |state, _| match res {
+            Ok(()) => {
+                state.push_toast(t("Comment posted"));
+                let tok = state
+                    .tab_by_id_mut(tab_id)
+                    .and_then(|tab| tab.watch.sort_new_token.clone().or_else(|| tab.watch.sort_top_token.clone()));
+                if let Some(tok) = tok {
+                    state.load_comments(tab_id, tok, true);
+                }
+            }
+            Err(e) => state.push_toast(e.to_string()),
+        });
+    });
+}
+
+fn submit_reply(s: &mut AppState, account: std::sync::Arc<()>, params: String) {
+    let body = s.tab().watch.reply_draft.text.trim().to_string();
+    if body.is_empty() {
+        return;
+    }
+    s.tab_mut().watch.reply_draft = TextEdit::new("");
+    s.tab_mut().watch.reply_target = None;
+    std::thread::spawn(move || {
+        let res = innertube::post_reply(&account, &params, &body);
+        dispatch(move |state, _| match res {
+            Ok(()) => state.push_toast(t("Reply posted")),
+            Err(e) => state.push_toast(e.to_string()),
+        });
+    });
+}
+
+fn toggle_comment_like_local(s: &mut AppState, cid: &str, liked: bool) {
+    let update = |c: &mut Comment| {
+        if c.id == cid && c.actions.liked != liked {
+            c.actions.liked = liked;
+            let cur = parse_count(&c.likes).unwrap_or(0);
+            let next = if liked { cur + 1 } else { cur.saturating_sub(1) };
+            c.likes = if next == 0 {
+                String::new()
+            } else {
+                compact_number(next)
+            };
+        }
+    };
+    let w = &mut s.tab_mut().watch;
+    for c in &mut w.comments {
+        update(c);
+    }
+    for reps in w.replies.values_mut() {
+        for c in reps {
+            update(c);
+        }
+    }
+}
+
+fn first_timestamp_secs(text: &str) -> Option<u64> {
+    for tok in text.split(|c: char| !c.is_ascii_digit() && c != ':') {
+        let parts: Vec<&str> = tok.split(':').collect();
+        if parts.len() == 2 || parts.len() == 3 {
+            if let (Ok(a), Ok(b)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>()) {
+                if parts.len() == 2 && b < 60 {
+                    return Some(a * 60 + b);
+                }
+                if parts.len() == 3 {
+                    if let Ok(c) = parts[2].parse::<u64>() {
+                        if b < 60 && c < 60 {
+                            return Some(a * 3600 + b * 60 + c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }

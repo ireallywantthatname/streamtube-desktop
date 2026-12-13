@@ -7,7 +7,7 @@ use crate::downloads;
 use crate::events::dispatch;
 use crate::i18n::{t, tf};
 use crate::store;
-use rune::{El, ScrollSpec, Tx, col, row, text};
+use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text, text_input};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
@@ -194,19 +194,34 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     if let Some(lid) = local_id {
         if !is_protected {
             let del_name = pl.title.clone();
-            actions = actions.child(pill_btn(
-                "pl-delete-local",
-                t("Delete playlist"),
-                Some("trash-2"),
-                false,
-                p,
-                move |s: &mut AppState, _| {
-                    s.modal = Some(Modal::ConfirmDeletePlaylist {
-                        id: lid,
-                        name: del_name.clone(),
-                    });
-                },
-            ));
+            actions = actions
+                .child(pill_btn(
+                    "pl-rename-toggle",
+                    t("Rename"),
+                    Some("edit-2"),
+                    pl.renaming,
+                    p,
+                    |s: &mut AppState, _| {
+                        let pld = &mut s.tab_mut().playlist;
+                        pld.renaming = !pld.renaming;
+                        if pld.renaming {
+                            pld.rename_edit = TextEdit::new(&pld.title);
+                        }
+                    },
+                ))
+                .child(pill_btn(
+                    "pl-delete-local",
+                    t("Delete playlist"),
+                    Some("trash-2"),
+                    false,
+                    p,
+                    move |s: &mut AppState, _| {
+                        s.modal = Some(Modal::ConfirmDeletePlaylist {
+                            id: lid,
+                            name: del_name.clone(),
+                        });
+                    },
+                ));
         }
     }
 
@@ -218,6 +233,54 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         .fill(p.surface)
         .child(text(pl.title.as_str()).font(p.h1()).color(p.text))
         .child(text(meta.join(" · ")).font(p.small()).color(p.text2));
+
+    if let Some(lid) = local_id {
+        if pl.renaming && !is_protected {
+            header = header.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text_input(&pl.rename_edit, p.body())
+                            .key("pl-rename-in")
+                            .label(t("Playlist name"))
+                            .grow(1.0)
+                            .h(36.0)
+                            .px(12.0)
+                            .radius(8.0)
+                            .fill(p.surface2)
+                            .border(1.0, p.border)
+                            .color(p.text)
+                            .single_line()
+                            .on_edit(|s: &mut AppState| &mut s.tab_mut().playlist.rename_edit)
+                            .on_submit(move |s: &mut AppState, _| {
+                                let name = s.tab().playlist.rename_edit.text.trim().to_string();
+                                if !name.is_empty() {
+                                    store::playlist_rename(lid, &name);
+                                    s.refresh_store_caches();
+                                    s.load_local_playlist(tab_id, lid);
+                                    s.push_toast(t("Playlist renamed"));
+                                }
+                            }),
+                    )
+                    .child(accent_btn(
+                        "pl-rename-save",
+                        t("Save"),
+                        p,
+                        move |s: &mut AppState, _| {
+                            let name = s.tab().playlist.rename_edit.text.trim().to_string();
+                            if !name.is_empty() {
+                                store::playlist_rename(lid, &name);
+                                s.refresh_store_caches();
+                                s.load_local_playlist(tab_id, lid);
+                                s.push_toast(t("Playlist renamed"));
+                            }
+                        },
+                    )),
+            );
+        }
+    }
 
     if let Some(desc) = &pl.description {
         if !desc.is_empty() {
@@ -310,7 +373,12 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         content = content.child(list);
     }
 
-    if let Some(cont) = pl.continuation.clone() {
+    if pl
+        .pager
+        .as_ref()
+        .and_then(innertube::PlaylistPager::next_token)
+        .is_some()
+    {
         let serial = pl.serial;
         let loading = pl.loading;
         let authed = pl.authed;
@@ -329,8 +397,16 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                     if s.tab().playlist.loading {
                         return;
                     }
+                    let Some(tok) = s
+                        .tab_mut()
+                        .playlist
+                        .pager
+                        .as_mut()
+                        .and_then(innertube::PlaylistPager::take_next)
+                    else {
+                        return;
+                    };
                     s.tab_mut().playlist.loading = true;
-                    let tok = cont.clone();
                     std::thread::spawn(move || {
                         let res = innertube::playlist_continue(&tok, authed);
                         dispatch(move |state, _| {
@@ -342,7 +418,9 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
                                             &mut tab.playlist.videos,
                                             vids,
                                         );
-                                        tab.playlist.continuation = next;
+                                        if let Some(pager) = &mut tab.playlist.pager {
+                                            pager.advance(next);
+                                        }
                                     }
                                 }
                             }
