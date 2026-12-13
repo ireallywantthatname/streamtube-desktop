@@ -95,6 +95,12 @@ const GL_UNSIGNED_BYTE: GLenum = 0x1401;
 const GL_PIXEL_PACK_BUFFER: GLenum = 0x88EB;
 const GL_STREAM_READ: GLenum = 0x88E1;
 const GL_MAP_READ_BIT: GLbitfield = 0x0001;
+const GL_SCISSOR_TEST: GLenum = 0x0C11;
+const GL_PACK_ROW_LENGTH: GLenum = 0x0D02;
+const GL_PACK_SKIP_ROWS: GLenum = 0x0D03;
+const GL_PACK_SKIP_PIXELS: GLenum = 0x0D04;
+const GL_PACK_ALIGNMENT: GLenum = 0x0D05;
+const GL_FRAMEBUFFER_SRGB: GLenum = 0x8DB9;
 
 const RING_SLOTS: usize = 3;
 const MAX_RING_SLOTS: usize = 4;
@@ -159,6 +165,8 @@ struct GlFns {
     blit_framebuffer:
         unsafe extern "C" fn(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum),
     read_pixels: unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *mut c_void),
+    disable: unsafe extern "C" fn(GLenum),
+    pixel_storei: unsafe extern "C" fn(GLenum, GLint),
     gen_buffers: Option<unsafe extern "C" fn(GLsizei, *mut GLuint)>,
     delete_buffers: Option<unsafe extern "C" fn(GLsizei, *const GLuint)>,
     bind_buffer: Option<unsafe extern "C" fn(GLenum, GLuint)>,
@@ -290,6 +298,8 @@ unsafe fn load_gl(egl: &EglFns) -> Result<GlFns> {
             check_framebuffer_status: proc_fn(egl, "glCheckFramebufferStatus")?,
             blit_framebuffer: proc_fn(egl, "glBlitFramebuffer")?,
             read_pixels: proc_fn(egl, "glReadPixels")?,
+            disable: proc_fn(egl, "glDisable")?,
+            pixel_storei: proc_fn(egl, "glPixelStorei")?,
             gen_buffers: opt_proc_fn(egl, "glGenBuffers"),
             delete_buffers: opt_proc_fn(egl, "glDeleteBuffers"),
             bind_buffer: opt_proc_fn(egl, "glBindBuffer"),
@@ -779,9 +789,30 @@ impl GpuVideoRing {
         None
     }
 
+    unsafe fn sanitize_sample_state(&self) {
+        unsafe {
+            (self.gl.disable)(GL_SCISSOR_TEST);
+            (self.gl.disable)(GL_FRAMEBUFFER_SRGB);
+            let _ = (self.gl.get_error)();
+            (self.gl.pixel_storei)(GL_PACK_ALIGNMENT, 4);
+            (self.gl.pixel_storei)(GL_PACK_ROW_LENGTH, 0);
+            (self.gl.pixel_storei)(GL_PACK_SKIP_PIXELS, 0);
+            (self.gl.pixel_storei)(GL_PACK_SKIP_ROWS, 0);
+            if let Some(bind_buf) = self.gl.bind_buffer {
+                bind_buf(GL_PIXEL_PACK_BUFFER, 0);
+            }
+        }
+    }
+
     pub fn sample_small(&mut self, slot_idx: usize) -> Option<Vec<u8>> {
         let len = (SAMPLE_W * SAMPLE_H * 4) as usize;
         let (w, h) = self.size;
+        if w == 0 || h == 0 || slot_idx >= self.slots.len() {
+            return None;
+        }
+        unsafe {
+            self.sanitize_sample_state();
+        }
         if self.sample_pbos[0] != 0 {
             if let (Some(bind_buf), Some(map_range), Some(unmap_buf)) =
                 (self.gl.bind_buffer, self.gl.map_buffer_range, self.gl.unmap_buffer)
@@ -987,5 +1018,21 @@ impl Drop for GpuVideoRing {
             (self.libs.egl.terminate)(self.display);
             (self.libs.gbm.device_destroy)(self.gbm);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gl_state_constants_match_opengl_spec() {
+        assert_eq!(GL_SCISSOR_TEST, 0x0C11);
+        assert_eq!(GL_PACK_ROW_LENGTH, 0x0D02);
+        assert_eq!(GL_PACK_SKIP_ROWS, 0x0D03);
+        assert_eq!(GL_PACK_SKIP_PIXELS, 0x0D04);
+        assert_eq!(GL_PACK_ALIGNMENT, 0x0D05);
+        assert_eq!(GL_FRAMEBUFFER_SRGB, 0x8DB9);
+        assert_eq!(GL_PIXEL_PACK_BUFFER, 0x88EB);
     }
 }
