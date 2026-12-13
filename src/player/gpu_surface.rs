@@ -28,9 +28,13 @@ type GLenum = u32;
 type GLint = i32;
 type GLsizei = i32;
 type GLbitfield = u32;
+type GLsizeiptr = isize;
+type GLintptr = isize;
+type GLboolean = u8;
 
 const EGL_FALSE: EGLBoolean = 0;
 const EGL_NONE: EGLint = 0x3038;
+const EGL_EXTENSIONS: EGLint = 0x3055;
 const EGL_SURFACE_TYPE: EGLint = 0x3033;
 const EGL_RENDERABLE_TYPE: EGLint = 0x3040;
 const EGL_OPENGL_BIT: EGLint = 0x0008;
@@ -71,6 +75,7 @@ const EGL_SYNC_NATIVE_FENCE_ANDROID: EGLenum = 0x3144;
 const GBM_BO_USE_RENDERING: u32 = 1 << 2;
 const GBM_BO_USE_LINEAR: u32 = 1 << 4;
 
+const GL_NO_ERROR: GLenum = 0;
 const GL_TEXTURE_2D: GLenum = 0x0DE1;
 const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
 const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
@@ -87,15 +92,22 @@ const GL_COLOR_BUFFER_BIT: GLbitfield = 0x0000_4000;
 const GL_RGBA: GLenum = 0x1908;
 const GL_RGBA8: GLint = 0x8058;
 const GL_UNSIGNED_BYTE: GLenum = 0x1401;
+const GL_PIXEL_PACK_BUFFER: GLenum = 0x88EB;
+const GL_STREAM_READ: GLenum = 0x88E1;
+const GL_MAP_READ_BIT: GLbitfield = 0x0001;
 
 const RING_SLOTS: usize = 3;
-pub const SAMPLE_W: u32 = 32;
-pub const SAMPLE_H: u32 = 18;
+const MAX_RING_SLOTS: usize = 4;
+pub const SAMPLE_W: u32 = 160;
+pub const SAMPLE_H: u32 = 90;
 
 struct GbmFns {
     _lib: Library,
     create_device: unsafe extern "C" fn(c_int) -> *mut c_void,
     device_destroy: unsafe extern "C" fn(*mut c_void),
+    bo_create_with_modifiers2: Option<
+        unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const u64, c_uint, u32) -> *mut c_void,
+    >,
     bo_create_with_modifiers:
         Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const u64, c_uint) -> *mut c_void>,
     bo_create: unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void,
@@ -112,14 +124,15 @@ struct GbmFns {
 struct EglFns {
     _lib: Library,
     get_proc_address: unsafe extern "C" fn(*const c_char) -> *const c_void,
-    get_display: unsafe extern "C" fn(*mut c_void) -> EGLDisplay,
     initialize: unsafe extern "C" fn(EGLDisplay, *mut EGLint, *mut EGLint) -> EGLBoolean,
     terminate: unsafe extern "C" fn(EGLDisplay) -> EGLBoolean,
+    query_string: unsafe extern "C" fn(EGLDisplay, EGLint) -> *const c_char,
     bind_api: unsafe extern "C" fn(EGLenum) -> EGLBoolean,
     choose_config: unsafe extern "C" fn(EGLDisplay, *const EGLint, *mut EGLConfig, EGLint, *mut EGLint) -> EGLBoolean,
     create_context: unsafe extern "C" fn(EGLDisplay, EGLConfig, EGLContext, *const EGLint) -> EGLContext,
     destroy_context: unsafe extern "C" fn(EGLDisplay, EGLContext) -> EGLBoolean,
     make_current: unsafe extern "C" fn(EGLDisplay, EGLSurface, EGLSurface, EGLContext) -> EGLBoolean,
+    get_platform_display: Option<unsafe extern "C" fn(EGLenum, *mut c_void, *const isize) -> EGLDisplay>,
     get_platform_display_ext:
         Option<unsafe extern "C" fn(EGLenum, *mut c_void, *const EGLint) -> EGLDisplay>,
     create_image_khr:
@@ -131,6 +144,7 @@ struct EglFns {
 }
 
 struct GlFns {
+    get_error: unsafe extern "C" fn() -> GLenum,
     gen_textures: unsafe extern "C" fn(GLsizei, *mut GLuint),
     delete_textures: unsafe extern "C" fn(GLsizei, *const GLuint),
     bind_texture: unsafe extern "C" fn(GLenum, GLuint),
@@ -145,6 +159,12 @@ struct GlFns {
     blit_framebuffer:
         unsafe extern "C" fn(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum),
     read_pixels: unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *mut c_void),
+    gen_buffers: Option<unsafe extern "C" fn(GLsizei, *mut GLuint)>,
+    delete_buffers: Option<unsafe extern "C" fn(GLsizei, *const GLuint)>,
+    bind_buffer: Option<unsafe extern "C" fn(GLenum, GLuint)>,
+    buffer_data: Option<unsafe extern "C" fn(GLenum, GLsizeiptr, *const c_void, GLenum)>,
+    map_buffer_range: Option<unsafe extern "C" fn(GLenum, GLintptr, GLsizeiptr, GLbitfield) -> *mut c_void>,
+    unmap_buffer: Option<unsafe extern "C" fn(GLenum) -> GLboolean>,
     flush: unsafe extern "C" fn(),
     finish: unsafe extern "C" fn(),
 }
@@ -189,12 +209,14 @@ fn load_libs() -> Result<&'static GpuLibs> {
                 return Err("EGL_KHR_image_base unavailable".into());
             }
             let platform_ptr = egl_proc("eglGetPlatformDisplayEXT");
+            let platform15_ptr = egl_proc("eglGetPlatformDisplay");
             let create_sync_ptr = egl_proc("eglCreateSyncKHR");
             let destroy_sync_ptr = egl_proc("eglDestroySyncKHR");
             let dup_fence_ptr = egl_proc("eglDupNativeFenceFDANDROID");
             let gbm = GbmFns {
                 create_device: sym!(gbm_lib, "gbm_create_device"),
                 device_destroy: sym!(gbm_lib, "gbm_device_destroy"),
+                bo_create_with_modifiers2: opt_sym!(gbm_lib, "gbm_bo_create_with_modifiers2"),
                 bo_create_with_modifiers: opt_sym!(gbm_lib, "gbm_bo_create_with_modifiers"),
                 bo_create: sym!(gbm_lib, "gbm_bo_create"),
                 bo_destroy: sym!(gbm_lib, "gbm_bo_destroy"),
@@ -209,14 +231,16 @@ fn load_libs() -> Result<&'static GpuLibs> {
             };
             let egl = EglFns {
                 get_proc_address,
-                get_display: sym!(egl_lib, "eglGetDisplay"),
                 initialize: sym!(egl_lib, "eglInitialize"),
                 terminate: sym!(egl_lib, "eglTerminate"),
+                query_string: sym!(egl_lib, "eglQueryString"),
                 bind_api: sym!(egl_lib, "eglBindAPI"),
                 choose_config: sym!(egl_lib, "eglChooseConfig"),
                 create_context: sym!(egl_lib, "eglCreateContext"),
                 destroy_context: sym!(egl_lib, "eglDestroyContext"),
                 make_current: sym!(egl_lib, "eglMakeCurrent"),
+                get_platform_display: (!platform15_ptr.is_null())
+                    .then(|| std::mem::transmute(platform15_ptr)),
                 get_platform_display_ext: (!platform_ptr.is_null())
                     .then(|| std::mem::transmute(platform_ptr)),
                 create_image_khr: std::mem::transmute(create_image_ptr),
@@ -241,8 +265,18 @@ unsafe fn load_gl(egl: &EglFns) -> Result<GlFns> {
         }
         Ok(unsafe { std::mem::transmute_copy(&p) })
     }
+    unsafe fn opt_proc_fn<T>(egl: &EglFns, name: &str) -> Option<T> {
+        let c = CString::new(name).ok()?;
+        let p = unsafe { (egl.get_proc_address)(c.as_ptr()) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&p) })
+        }
+    }
     unsafe {
         Ok(GlFns {
+            get_error: proc_fn(egl, "glGetError")?,
             gen_textures: proc_fn(egl, "glGenTextures")?,
             delete_textures: proc_fn(egl, "glDeleteTextures")?,
             bind_texture: proc_fn(egl, "glBindTexture")?,
@@ -256,9 +290,23 @@ unsafe fn load_gl(egl: &EglFns) -> Result<GlFns> {
             check_framebuffer_status: proc_fn(egl, "glCheckFramebufferStatus")?,
             blit_framebuffer: proc_fn(egl, "glBlitFramebuffer")?,
             read_pixels: proc_fn(egl, "glReadPixels")?,
+            gen_buffers: opt_proc_fn(egl, "glGenBuffers"),
+            delete_buffers: opt_proc_fn(egl, "glDeleteBuffers"),
+            bind_buffer: opt_proc_fn(egl, "glBindBuffer"),
+            buffer_data: opt_proc_fn(egl, "glBufferData"),
+            map_buffer_range: opt_proc_fn(egl, "glMapBufferRange"),
+            unmap_buffer: opt_proc_fn(egl, "glUnmapBuffer"),
             flush: proc_fn(egl, "glFlush")?,
             finish: proc_fn(egl, "glFinish")?,
         })
+    }
+}
+
+struct InFlightGuard(Arc<AtomicBool>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -274,20 +322,23 @@ struct RingSlot {
 pub struct GpuVideoRing {
     libs: &'static GpuLibs,
     gl: GlFns,
-    _drm_file: std::fs::File,
+    drm_file: std::fs::File,
     gbm: *mut c_void,
     display: EGLDisplay,
     context: EGLContext,
+    has_dmabuf_modifiers: bool,
     fourcc: u32,
     modifiers: Vec<u64>,
     size: (u32, u32),
     slots: Vec<RingSlot>,
+    retired: Vec<RingSlot>,
     next_slot: usize,
     sample_fbo: GLuint,
     sample_tex: GLuint,
+    sample_pbos: [GLuint; 2],
+    pbo_idx: usize,
+    pbo_primed: bool,
 }
-
-unsafe impl Send for GpuVideoRing {}
 
 pub unsafe extern "C" fn egl_get_proc_address(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
     let Ok(libs) = load_libs() else {
@@ -336,9 +387,13 @@ impl GpuVideoRing {
             if gbm.is_null() {
                 return Err(anyhow!("gbm_create_device failed for {render_node}"));
             }
-            let display = match libs.egl.get_platform_display_ext {
-                Some(f) => f(EGL_PLATFORM_GBM_KHR, gbm, ptr::null()),
-                None => (libs.egl.get_display)(gbm),
+            let display = match (libs.egl.get_platform_display_ext, libs.egl.get_platform_display) {
+                (Some(f), _) => f(EGL_PLATFORM_GBM_KHR, gbm, ptr::null()),
+                (None, Some(f)) => f(EGL_PLATFORM_GBM_KHR, gbm, ptr::null()),
+                (None, None) => {
+                    (libs.gbm.device_destroy)(gbm);
+                    return Err(anyhow!("EGL platform GBM display extension unavailable"));
+                }
             };
             if display.is_null() {
                 (libs.gbm.device_destroy)(gbm);
@@ -349,7 +404,23 @@ impl GpuVideoRing {
                 (libs.gbm.device_destroy)(gbm);
                 return Err(anyhow!("eglInitialize failed"));
             }
-            let context = Self::create_context(libs, display)?;
+            let ext_ptr = (libs.egl.query_string)(display, EGL_EXTENSIONS);
+            let ext_str = if ext_ptr.is_null() {
+                ""
+            } else {
+                CStr::from_ptr(ext_ptr).to_str().unwrap_or("")
+            };
+            let has_dmabuf_modifiers = ext_str
+                .split_whitespace()
+                .any(|e| e == "EGL_EXT_image_dma_buf_import_modifiers");
+            let context = match Self::create_context(libs, display) {
+                Ok(ctx) => ctx,
+                Err(e) => {
+                    (libs.egl.terminate)(display);
+                    (libs.gbm.device_destroy)(gbm);
+                    return Err(e);
+                }
+            };
             if (libs.egl.make_current)(display, ptr::null_mut(), ptr::null_mut(), context) == EGL_FALSE {
                 (libs.egl.destroy_context)(display, context);
                 (libs.egl.terminate)(display);
@@ -385,25 +456,57 @@ impl GpuVideoRing {
             (gl.gen_framebuffers)(1, &mut sample_fbo);
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, sample_fbo);
             (gl.framebuffer_texture_2d)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sample_tex, 0);
+            let sample_status = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
             (gl.bind_texture)(GL_TEXTURE_2D, 0);
+            if sample_status != GL_FRAMEBUFFER_COMPLETE {
+                (gl.delete_framebuffers)(1, &sample_fbo);
+                (gl.delete_textures)(1, &sample_tex);
+                (libs.egl.make_current)(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+                (libs.egl.destroy_context)(display, context);
+                (libs.egl.terminate)(display);
+                (libs.gbm.device_destroy)(gbm);
+                return Err(anyhow!("sample FBO incomplete: 0x{sample_status:x}"));
+            }
+
+            let mut sample_pbos = [0u32; 2];
+            if let (Some(gen_bufs), Some(bind_buf), Some(buf_data)) = (gl.gen_buffers, gl.bind_buffer, gl.buffer_data) {
+                if gl.map_buffer_range.is_some() && gl.unmap_buffer.is_some() && gl.delete_buffers.is_some() {
+                    gen_bufs(2, sample_pbos.as_mut_ptr());
+                    let bytes = (SAMPLE_W * SAMPLE_H * 4) as GLsizeiptr;
+                    for &pbo in &sample_pbos {
+                        bind_buf(GL_PIXEL_PACK_BUFFER, pbo);
+                        buf_data(GL_PIXEL_PACK_BUFFER, bytes, ptr::null(), GL_STREAM_READ);
+                    }
+                    bind_buf(GL_PIXEL_PACK_BUFFER, 0);
+                }
+            }
 
             Ok(Self {
                 libs,
                 gl,
-                _drm_file: drm_file,
+                drm_file,
                 gbm,
                 display,
                 context,
+                has_dmabuf_modifiers,
                 fourcc,
                 modifiers,
                 size: (0, 0),
                 slots: Vec::new(),
+                retired: Vec::new(),
                 next_slot: 0,
                 sample_fbo,
                 sample_tex,
+                sample_pbos,
+                pbo_idx: 0,
+                pbo_primed: false,
             })
         }
+    }
+
+    pub fn drm_fd(&self) -> c_int {
+        self.drm_file.as_raw_fd()
     }
 
     unsafe fn create_context(libs: &GpuLibs, display: EGLDisplay) -> Result<EGLContext> {
@@ -444,14 +547,23 @@ impl GpuVideoRing {
     }
 
     pub fn ensure_size(&mut self, width: u32, height: u32) -> Result<()> {
-        if self.size == (width, height) && self.slots.len() == RING_SLOTS {
+        self.reap_retired();
+        if self.size == (width, height) && self.slots.len() >= RING_SLOTS {
             return Ok(());
         }
-        self.clear_slots();
         let mut new_slots = Vec::with_capacity(RING_SLOTS);
         for _ in 0..RING_SLOTS {
-            new_slots.push(self.alloc_slot(width, height)?);
+            match self.alloc_slot(width, height) {
+                Ok(slot) => new_slots.push(slot),
+                Err(e) => {
+                    for s in new_slots {
+                        self.destroy_slot(s);
+                    }
+                    return Err(e);
+                }
+            }
         }
+        self.retire_current_slots();
         self.slots = new_slots;
         self.size = (width, height);
         self.next_slot = 0;
@@ -460,47 +572,55 @@ impl GpuVideoRing {
 
     fn alloc_slot(&self, width: u32, height: u32) -> Result<RingSlot> {
         unsafe {
-            let bo = if let Some(create_mod) = self.libs.gbm.bo_create_with_modifiers {
-                let p = create_mod(
-                    self.gbm,
-                    width,
-                    height,
-                    self.fourcc,
-                    self.modifiers.as_ptr(),
-                    self.modifiers.len() as c_uint,
-                );
-                if p.is_null() && self.modifiers.contains(&DRM_FORMAT_MOD_LINEAR) {
-                    (self.libs.gbm.bo_create)(
+            let mut used_linear_fallback = false;
+            let mut bo = ptr::null_mut();
+            if self.has_dmabuf_modifiers {
+                if let Some(create_mod2) = self.libs.gbm.bo_create_with_modifiers2 {
+                    bo = create_mod2(
                         self.gbm,
                         width,
                         height,
                         self.fourcc,
-                        GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR,
-                    )
-                } else {
-                    p
+                        self.modifiers.as_ptr(),
+                        self.modifiers.len() as c_uint,
+                        GBM_BO_USE_RENDERING,
+                    );
                 }
-            } else if self.modifiers.contains(&DRM_FORMAT_MOD_LINEAR) {
-                (self.libs.gbm.bo_create)(
+                if bo.is_null() {
+                    if let Some(create_mod) = self.libs.gbm.bo_create_with_modifiers {
+                        bo = create_mod(
+                            self.gbm,
+                            width,
+                            height,
+                            self.fourcc,
+                            self.modifiers.as_ptr(),
+                            self.modifiers.len() as c_uint,
+                        );
+                    }
+                }
+            }
+            if bo.is_null() && self.modifiers.contains(&DRM_FORMAT_MOD_LINEAR) {
+                used_linear_fallback = true;
+                bo = (self.libs.gbm.bo_create)(
                     self.gbm,
                     width,
                     height,
                     self.fourcc,
                     GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR,
-                )
-            } else {
-                ptr::null_mut()
-            };
+                );
+            }
             if bo.is_null() {
                 return Err(anyhow!("gbm_bo_create failed for {width}x{height}"));
             }
-            let modifier = self
-                .libs
-                .gbm
-                .bo_get_modifier
-                .map(|f| f(bo))
-                .filter(|m| *m != DRM_FORMAT_MOD_INVALID)
-                .unwrap_or(DRM_FORMAT_MOD_LINEAR);
+            let raw_modifier = self.libs.gbm.bo_get_modifier.map(|f| f(bo)).unwrap_or(DRM_FORMAT_MOD_INVALID);
+            let modifier = if raw_modifier != DRM_FORMAT_MOD_INVALID {
+                raw_modifier
+            } else if used_linear_fallback {
+                DRM_FORMAT_MOD_LINEAR
+            } else {
+                (self.libs.gbm.bo_destroy)(bo);
+                return Err(anyhow!("gbm_bo_get_modifier returned invalid modifier"));
+            };
             let plane_count = self
                 .libs
                 .gbm
@@ -565,18 +685,15 @@ impl GpuVideoRing {
                     .unwrap_or_else(|| (self.libs.gbm.bo_get_stride)(bo));
                 let offset = self.libs.gbm.bo_get_offset.map(|f| f(bo, p as c_int)).unwrap_or(0);
                 let (k_fd, k_off, k_pitch, k_lo, k_hi) = plane_keys[p];
-                attribs.extend_from_slice(&[
-                    k_fd,
-                    fd.as_raw_fd(),
-                    k_off,
-                    offset as EGLint,
-                    k_pitch,
-                    stride as EGLint,
-                    k_lo,
-                    (modifier & 0xFFFF_FFFF) as u32 as EGLint,
-                    k_hi,
-                    (modifier >> 32) as u32 as EGLint,
-                ]);
+                attribs.extend_from_slice(&[k_fd, fd.as_raw_fd(), k_off, offset as EGLint, k_pitch, stride as EGLint]);
+                if self.has_dmabuf_modifiers {
+                    attribs.extend_from_slice(&[
+                        k_lo,
+                        (modifier & 0xFFFF_FFFF) as u32 as EGLint,
+                        k_hi,
+                        (modifier >> 32) as u32 as EGLint,
+                    ]);
+                }
                 planes.push(DmabufPlane {
                     fd,
                     offset,
@@ -605,6 +722,7 @@ impl GpuVideoRing {
                 }
             };
             let (mut texture, mut fbo) = (0, 0);
+            while (self.gl.get_error)() != GL_NO_ERROR {}
             (self.gl.gen_textures)(1, &mut texture);
             (self.gl.bind_texture)(GL_TEXTURE_2D, texture);
             (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -612,18 +730,19 @@ impl GpuVideoRing {
             (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             (self.gl.egl_image_target_texture_2d)(GL_TEXTURE_2D, image);
+            let tex_err = (self.gl.get_error)();
             (self.gl.gen_framebuffers)(1, &mut fbo);
             (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
             (self.gl.framebuffer_texture_2d)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
             let status = (self.gl.check_framebuffer_status)(GL_FRAMEBUFFER);
             (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
-            if status != GL_FRAMEBUFFER_COMPLETE {
+            if tex_err != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE {
                 (self.gl.delete_framebuffers)(1, &fbo);
                 (self.gl.delete_textures)(1, &texture);
                 (self.libs.egl.destroy_image_khr)(self.display, image);
                 (self.libs.gbm.bo_destroy)(bo);
-                return Err(anyhow!("dmabuf FBO incomplete: 0x{status:x}"));
+                return Err(anyhow!("dmabuf FBO incomplete: err=0x{tex_err:x} status=0x{status:x}"));
             }
             Ok(RingSlot {
                 bo,
@@ -637,6 +756,10 @@ impl GpuVideoRing {
     }
 
     pub fn acquire_slot(&mut self) -> Option<(usize, c_int)> {
+        self.reap_retired();
+        if self.slots.is_empty() {
+            return None;
+        }
         for offset in 0..self.slots.len() {
             let idx = (self.next_slot + offset) % self.slots.len();
             if !self.slots[idx].in_flight.load(Ordering::Acquire) {
@@ -644,14 +767,72 @@ impl GpuVideoRing {
                 return Some((idx, self.slots[idx].fbo as c_int));
             }
         }
-        let idx = self.next_slot;
-        self.next_slot = (idx + 1) % self.slots.len();
-        Some((idx, self.slots[idx].fbo as c_int))
+        if self.slots.len() < MAX_RING_SLOTS && self.size.0 > 0 && self.size.1 > 0 {
+            if let Ok(slot) = self.alloc_slot(self.size.0, self.size.1) {
+                let idx = self.slots.len();
+                let fbo = slot.fbo as c_int;
+                self.slots.push(slot);
+                self.next_slot = (idx + 1) % self.slots.len();
+                return Some((idx, fbo));
+            }
+        }
+        None
     }
 
-    pub fn sample_small(&self, slot_idx: usize) -> Vec<u8> {
-        let mut rgba = vec![0u8; (SAMPLE_W * SAMPLE_H * 4) as usize];
+    pub fn sample_small(&mut self, slot_idx: usize) -> Option<Vec<u8>> {
+        let len = (SAMPLE_W * SAMPLE_H * 4) as usize;
         let (w, h) = self.size;
+        if self.sample_pbos[0] != 0 {
+            if let (Some(bind_buf), Some(map_range), Some(unmap_buf)) =
+                (self.gl.bind_buffer, self.gl.map_buffer_range, self.gl.unmap_buffer)
+            {
+                let mut prev_rgba = None;
+                unsafe {
+                    if self.pbo_primed {
+                        bind_buf(GL_PIXEL_PACK_BUFFER, self.sample_pbos[self.pbo_idx]);
+                        let ptr = map_range(GL_PIXEL_PACK_BUFFER, 0, len as GLsizeiptr, GL_MAP_READ_BIT);
+                        if !ptr.is_null() {
+                            let mut out = vec![0u8; len];
+                            ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), len);
+                            unmap_buf(GL_PIXEL_PACK_BUFFER);
+                            prev_rgba = Some(out);
+                        }
+                    }
+                    let next = 1 - self.pbo_idx;
+                    (self.gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, self.slots[slot_idx].fbo);
+                    (self.gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, self.sample_fbo);
+                    (self.gl.blit_framebuffer)(
+                        0,
+                        0,
+                        w as GLint,
+                        h as GLint,
+                        0,
+                        0,
+                        SAMPLE_W as GLint,
+                        SAMPLE_H as GLint,
+                        GL_COLOR_BUFFER_BIT,
+                        GL_LINEAR as GLenum,
+                    );
+                    (self.gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, self.sample_fbo);
+                    bind_buf(GL_PIXEL_PACK_BUFFER, self.sample_pbos[next]);
+                    (self.gl.read_pixels)(
+                        0,
+                        0,
+                        SAMPLE_W as GLsizei,
+                        SAMPLE_H as GLsizei,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        ptr::null_mut(),
+                    );
+                    bind_buf(GL_PIXEL_PACK_BUFFER, 0);
+                    (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    self.pbo_idx = next;
+                    self.pbo_primed = true;
+                }
+                return prev_rgba;
+            }
+        }
+        let mut rgba = vec![0u8; len];
         unsafe {
             (self.gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, self.slots[slot_idx].fbo);
             (self.gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, self.sample_fbo);
@@ -679,10 +860,10 @@ impl GpuVideoRing {
             );
             (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
         }
-        rgba
+        Some(rgba)
     }
 
-    pub fn finish_slot(&self, slot_idx: usize) -> Dmabuf {
+    pub fn finish_slot(&self, slot_idx: usize, import_failed: Arc<AtomicBool>) -> Dmabuf {
         let slot = &self.slots[slot_idx];
         let fence_fd = unsafe {
             if let (Some(create_sync), Some(destroy_sync), Some(dup_fd)) = (
@@ -711,9 +892,12 @@ impl GpuVideoRing {
             }
         };
         slot.in_flight.store(true, Ordering::Release);
-        let flag = slot.in_flight.clone();
-        let mut dmabuf = Dmabuf::new(slot.buffer.clone()).on_read(move |_| {
-            flag.store(false, Ordering::Release);
+        let guard = InFlightGuard(slot.in_flight.clone());
+        let mut dmabuf = Dmabuf::new(slot.buffer.clone()).on_read(move |res| {
+            let _guard = guard;
+            if res.is_err() {
+                import_failed.store(true, Ordering::Release);
+            }
         });
         if let Some(fd) = fence_fd {
             dmabuf = dmabuf.acquire_fence(fd);
@@ -721,13 +905,50 @@ impl GpuVideoRing {
         dmabuf
     }
 
-    fn clear_slots(&mut self) {
+    fn destroy_slot(&self, slot: RingSlot) {
         unsafe {
-            for slot in self.slots.drain(..) {
-                (self.gl.delete_framebuffers)(1, &slot.fbo);
-                (self.gl.delete_textures)(1, &slot.texture);
-                (self.libs.egl.destroy_image_khr)(self.display, slot.image);
-                (self.libs.gbm.bo_destroy)(slot.bo);
+            (self.gl.delete_framebuffers)(1, &slot.fbo);
+            (self.gl.delete_textures)(1, &slot.texture);
+            (self.libs.egl.destroy_image_khr)(self.display, slot.image);
+            (self.libs.gbm.bo_destroy)(slot.bo);
+        }
+    }
+
+    fn reap_retired(&mut self) {
+        if self.retired.is_empty() {
+            return;
+        }
+        let mut keep = Vec::new();
+        let mut free = Vec::new();
+        for slot in self.retired.drain(..) {
+            if slot.in_flight.load(Ordering::Acquire) {
+                keep.push(slot);
+            } else {
+                free.push(slot);
+            }
+        }
+        self.retired = keep;
+        if !free.is_empty() {
+            unsafe { (self.gl.finish)() };
+            for slot in free {
+                self.destroy_slot(slot);
+            }
+        }
+    }
+
+    fn retire_current_slots(&mut self) {
+        let mut free = Vec::new();
+        for slot in self.slots.drain(..) {
+            if slot.in_flight.load(Ordering::Acquire) {
+                self.retired.push(slot);
+            } else {
+                free.push(slot);
+            }
+        }
+        if !free.is_empty() {
+            unsafe { (self.gl.finish)() };
+            for slot in free {
+                self.destroy_slot(slot);
             }
         }
         self.size = (0, 0);
@@ -746,8 +967,19 @@ impl GpuVideoRing {
 
 impl Drop for GpuVideoRing {
     fn drop(&mut self) {
-        self.clear_slots();
+        unsafe { (self.gl.finish)() };
+        for slot in std::mem::take(&mut self.slots) {
+            self.destroy_slot(slot);
+        }
+        for slot in std::mem::take(&mut self.retired) {
+            self.destroy_slot(slot);
+        }
         unsafe {
+            if self.sample_pbos[0] != 0 {
+                if let Some(delete_buffers) = self.gl.delete_buffers {
+                    delete_buffers(2, self.sample_pbos.as_ptr());
+                }
+            }
             (self.gl.delete_framebuffers)(1, &self.sample_fbo);
             (self.gl.delete_textures)(1, &self.sample_tex);
             (self.libs.egl.make_current)(self.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());

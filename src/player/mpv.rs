@@ -11,6 +11,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 type mpv_handle = c_void;
 type mpv_render_context = c_void;
@@ -25,6 +26,15 @@ struct mpv_render_param {
 struct mpv_opengl_init_params {
     get_proc_address: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
     get_proc_address_ctx: *mut c_void,
+}
+
+#[repr(C)]
+struct mpv_opengl_drm_params_v2 {
+    fd: c_int,
+    crtc_id: c_int,
+    connector_id: c_int,
+    atomic_request_ptr: *mut *mut c_void,
+    render_fd: c_int,
 }
 
 #[repr(C)]
@@ -121,11 +131,7 @@ impl Node {
                 (start.is_finite() && end.is_finite() && end > start).then_some((start, end))
             })
             .collect();
-        let disk_bytes = unsafe { self.field(b"file-cache-bytes") }
-            .filter(|n| n.format == MPV_FORMAT_INT64)
-            .and_then(|n| u64::try_from(unsafe { n.value.integer }).ok())
-            .unwrap_or(0);
-        Some(PropValue::Cache { ranges, disk_bytes })
+        Some(PropValue::Cache { ranges })
     }
 }
 
@@ -141,6 +147,7 @@ const RP_OPENGL_FBO: c_int = 3;
 const RP_FLIP_Y: c_int = 4;
 const RP_NEXT_FRAME_INFO: c_int = 11;
 const RP_BLOCK_FOR_TARGET_TIME: c_int = 12;
+const RP_DRM_DISPLAY_V2: c_int = 15;
 const RP_SW_SIZE: c_int = 17;
 const RP_SW_FORMAT: c_int = 18;
 const RP_SW_STRIDE: c_int = 19;
@@ -150,6 +157,7 @@ const RENDER_UPDATE_FRAME: u64 = 1;
 const FRAME_PRESENT: u64 = 1;
 const FRAME_REDRAW: u64 = 2;
 const FRAME_REPEAT: u64 = 4;
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(600);
 
 #[repr(C)]
 #[derive(Default)]
@@ -287,7 +295,6 @@ pub struct FrameSample {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub ambient: [f32; 3],
-    pub picture_serial: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -296,7 +303,7 @@ pub enum MpvEvent {
     PlaybackRestart,
     EndFile { eof: bool, error: Option<String> },
     Prop(&'static str, PropValue),
-    Frame { picture_serial: u64, sample: Option<FrameSample> },
+    Frame { sample: Option<FrameSample> },
     Shutdown,
 }
 
@@ -306,7 +313,7 @@ pub enum PropValue {
     Flag(bool),
     #[allow(dead_code)]
     Str(String),
-    Cache { ranges: Vec<(f64, f64)>, disk_bytes: u64 },
+    Cache { ranges: Vec<(f64, f64)> },
 }
 
 const OBSERVED: &[(&str, c_int)] = &[
@@ -378,7 +385,7 @@ fn average_ambient_rgba(rgba: &[u8]) -> [f32; 3] {
     [r as f32 / d, g as f32 / d, b as f32 / d]
 }
 
-fn sample_from_bgra(bgra: &[u8], w: u32, h: u32, picture_serial: u64) -> FrameSample {
+fn sample_from_bgra(bgra: &[u8], w: u32, h: u32) -> FrameSample {
     let mut rgba = Vec::with_capacity((SAMPLE_W * SAMPLE_H * 4) as usize);
     for sy in 0..SAMPLE_H {
         let y = ((sy as u64 * h as u64) / SAMPLE_H as u64).min(h.saturating_sub(1) as u64) as usize;
@@ -401,77 +408,52 @@ fn sample_from_bgra(bgra: &[u8], w: u32, h: u32, picture_serial: u64) -> FrameSa
         height: SAMPLE_H,
         rgba,
         ambient,
-        picture_serial,
+    }
+}
+
+struct OwnedRenderContext {
+    rctx: *mut mpv_render_context,
+    rc_free: unsafe extern "C" fn(*mut mpv_render_context),
+}
+
+impl Drop for OwnedRenderContext {
+    fn drop(&mut self) {
+        if !self.rctx.is_null() {
+            unsafe { (self.rc_free)(self.rctx) };
+            self.rctx = std::ptr::null_mut();
+        }
     }
 }
 
 enum RenderPipeline {
     Gpu {
-        rctx: *mut mpv_render_context,
+        rctx: OwnedRenderContext,
         ring: GpuVideoRing,
+        import_failed: Arc<AtomicBool>,
     },
     Sw {
-        rctx: *mut mpv_render_context,
+        rctx: OwnedRenderContext,
         buf: Vec<Block>,
         last_size: (u32, u32),
         fmt: CString,
     },
 }
 
-unsafe fn create_render_pipeline(
+unsafe fn set_sw_hwdec(f: &Fns, h: *mut mpv_handle) {
+    let name = CString::new("hwdec").unwrap();
+    let val = CString::new("auto-copy").unwrap();
+    let mut p: *const c_char = val.as_ptr();
+    unsafe {
+        (f.set_property_async)(h, 0, name.as_ptr(), MPV_FORMAT_STRING, &mut p as *mut *const c_char as *mut c_void);
+    }
+}
+
+unsafe fn create_sw_pipeline(
     f: &Fns,
     h: *mut mpv_handle,
     shared: &Arc<RenderShared>,
 ) -> Result<RenderPipeline> {
-    match GpuVideoRing::try_new() {
-        Ok(ring) => {
-            let api = CString::new("opengl")?;
-            let mut gl_init = mpv_opengl_init_params {
-                get_proc_address: egl_get_proc_address,
-                get_proc_address_ctx: std::ptr::null_mut(),
-            };
-            let mut params = [
-                mpv_render_param {
-                    kind: RP_API_TYPE,
-                    data: api.as_ptr() as *mut c_void,
-                },
-                mpv_render_param {
-                    kind: RP_OPENGL_INIT_PARAMS,
-                    data: (&mut gl_init as *mut mpv_opengl_init_params).cast(),
-                },
-                mpv_render_param {
-                    kind: 0,
-                    data: std::ptr::null_mut(),
-                },
-            ];
-            let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
-            let rc = unsafe { (f.rc_create)(&mut rctx, h, params.as_mut_ptr()) };
-            if rc >= 0 && !rctx.is_null() {
-                unsafe {
-                    (f.rc_set_update_callback)(
-                        rctx,
-                        Some(on_render_update),
-                        Arc::as_ptr(shared) as *mut c_void,
-                    );
-                }
-                let label = ring.format_label();
-                if crate::perf::on() {
-                    eprintln!("[mpv] zero-copy GPU video active: {label}");
-                }
-                *shared.backend_label.lock() = label;
-                return Ok(RenderPipeline::Gpu { rctx, ring });
-            }
-            if crate::perf::on() {
-                eprintln!("[mpv] opengl render context failed ({}), falling back to ByteFrame", err_str(rc));
-            }
-        }
-        Err(e) => {
-            if crate::perf::on() {
-                eprintln!("[mpv] zero-copy dmabuf unavailable ({e}), falling back to ByteFrame");
-            }
-        }
-    }
-
+    unsafe { set_sw_hwdec(f, h) };
     let api = CString::new("sw")?;
     let mut params = [
         mpv_render_param {
@@ -488,19 +470,115 @@ unsafe fn create_render_pipeline(
     if rc < 0 || rctx.is_null() {
         return Err(anyhow!("render context: {}", err_str(rc)));
     }
+    let owned = OwnedRenderContext {
+        rctx,
+        rc_free: f.rc_free,
+    };
     unsafe {
-        (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(shared) as *mut c_void);
+        (f.rc_set_update_callback)(owned.rctx, Some(on_render_update), Arc::as_ptr(shared) as *mut c_void);
     }
     if crate::perf::on() {
         eprintln!("[mpv] software ByteFrame fallback active");
     }
     *shared.backend_label.lock() = "SW ByteFrame (Vulkan upload)".into();
     Ok(RenderPipeline::Sw {
-        rctx,
+        rctx: owned,
         buf: Vec::new(),
         last_size: (0, 0),
         fmt: CString::new("bgr0")?,
     })
+}
+
+unsafe fn create_render_pipeline(
+    f: &Fns,
+    h: *mut mpv_handle,
+    shared: &Arc<RenderShared>,
+) -> Result<RenderPipeline> {
+    match GpuVideoRing::try_new().and_then(|mut ring| {
+        ring.ensure_size(64, 36)?;
+        Ok(ring)
+    }) {
+        Ok(ring) => {
+            let api = CString::new("opengl")?;
+            let mut gl_init = mpv_opengl_init_params {
+                get_proc_address: egl_get_proc_address,
+                get_proc_address_ctx: std::ptr::null_mut(),
+            };
+            let mut drm_v2 = mpv_opengl_drm_params_v2 {
+                fd: -1,
+                crtc_id: 0,
+                connector_id: 0,
+                atomic_request_ptr: std::ptr::null_mut(),
+                render_fd: ring.drm_fd(),
+            };
+            let mut params = [
+                mpv_render_param {
+                    kind: RP_API_TYPE,
+                    data: api.as_ptr() as *mut c_void,
+                },
+                mpv_render_param {
+                    kind: RP_OPENGL_INIT_PARAMS,
+                    data: (&mut gl_init as *mut mpv_opengl_init_params).cast(),
+                },
+                mpv_render_param {
+                    kind: RP_DRM_DISPLAY_V2,
+                    data: (&mut drm_v2 as *mut mpv_opengl_drm_params_v2).cast(),
+                },
+                mpv_render_param {
+                    kind: 0,
+                    data: std::ptr::null_mut(),
+                },
+            ];
+            let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
+            let rc = unsafe { (f.rc_create)(&mut rctx, h, params.as_mut_ptr()) };
+            if rc >= 0 && !rctx.is_null() {
+                let owned = OwnedRenderContext {
+                    rctx,
+                    rc_free: f.rc_free,
+                };
+                unsafe {
+                    (f.rc_set_update_callback)(
+                        owned.rctx,
+                        Some(on_render_update),
+                        Arc::as_ptr(shared) as *mut c_void,
+                    );
+                }
+                let label = ring.format_label();
+                if crate::perf::on() {
+                    eprintln!("[mpv] zero-copy GPU video active: {label}");
+                }
+                *shared.backend_label.lock() = label;
+                return Ok(RenderPipeline::Gpu {
+                    rctx: owned,
+                    ring,
+                    import_failed: Arc::new(AtomicBool::new(false)),
+                });
+            }
+            if crate::perf::on() {
+                eprintln!("[mpv] opengl render context failed ({}), falling back to ByteFrame", err_str(rc));
+            }
+        }
+        Err(e) => {
+            if crate::perf::on() {
+                eprintln!("[mpv] zero-copy dmabuf unavailable ({e}), falling back to ByteFrame");
+            }
+        }
+    }
+
+    unsafe { create_sw_pipeline(f, h, shared) }
+}
+
+struct InitHandleGuard {
+    h: *mut mpv_handle,
+    destroy: unsafe extern "C" fn(*mut mpv_handle),
+}
+
+impl Drop for InitHandleGuard {
+    fn drop(&mut self) {
+        if !self.h.is_null() {
+            unsafe { (self.destroy)(self.h) };
+        }
+    }
 }
 
 impl Mpv {
@@ -512,24 +590,30 @@ impl Mpv {
         let (_, f) = lib()?;
         let events = Arc::new(events);
         unsafe {
-            let h = (f.create)();
-            if h.is_null() {
+            let raw_h = (f.create)();
+            if raw_h.is_null() {
                 return Err(anyhow!("mpv_create failed"));
             }
+            let mut guard = InitHandleGuard {
+                h: raw_h,
+                destroy: f.terminate_destroy,
+            };
             for (k, v) in options {
                 let k = CString::new(*k)?;
                 let v = CString::new(*v)?;
-                (f.set_option_string)(h, k.as_ptr(), v.as_ptr());
+                (f.set_option_string)(guard.h, k.as_ptr(), v.as_ptr());
             }
-            let rc = (f.initialize)(h);
+            let rc = (f.initialize)(guard.h);
             if rc < 0 {
-                (f.terminate_destroy)(h);
                 return Err(anyhow!("mpv_initialize failed: {}", err_str(rc)));
             }
             for (i, (name, fmt)) in OBSERVED.iter().enumerate() {
                 let n = CString::new(*name)?;
-                (f.observe_property)(h, i as u64, n.as_ptr(), *fmt);
+                (f.observe_property)(guard.h, i as u64, n.as_ptr(), *fmt);
             }
+            let h = guard.h;
+            guard.h = std::ptr::null_mut();
+
             let render = Arc::new(RenderShared {
                 wake: Mutex::new(false),
                 cv: Condvar::new(),
@@ -603,6 +687,7 @@ impl Mpv {
                     }
                 }
             })?;
+            mpv.threads.lock().push(t1);
 
             let r = render.clone();
             let r_handle = handle.clone();
@@ -610,7 +695,7 @@ impl Mpv {
             let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
             let t2 = std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
                 let (_, f) = lib().unwrap();
-                let mut pipeline = match create_render_pipeline(f, r_handle.0, &r) {
+                let mut pipeline = Some(match create_render_pipeline(f, r_handle.0, &r) {
                     Ok(p) => {
                         let _ = ready_tx.send(Ok(()));
                         p
@@ -619,8 +704,8 @@ impl Mpv {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
-                };
-                let mut sample_tick: u32 = 0;
+                });
+                let mut last_sample: Option<Instant> = None;
                 loop {
                     {
                         let mut w = r.wake.lock();
@@ -632,8 +717,24 @@ impl Mpv {
                     if r.stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let rctx = match &pipeline {
-                        RenderPipeline::Gpu { rctx, .. } | RenderPipeline::Sw { rctx, .. } => *rctx,
+                    let need_sw_fallback = matches!(
+                        pipeline.as_ref(),
+                        Some(RenderPipeline::Gpu { import_failed, .. }) if import_failed.load(Ordering::Acquire)
+                    );
+                    if need_sw_fallback {
+                        pipeline = None;
+                        match create_sw_pipeline(f, r_handle.0, &r) {
+                            Ok(sw) => {
+                                pipeline = Some(sw);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let Some(active) = pipeline.as_mut() else {
+                        break;
+                    };
+                    let rctx = match active {
+                        RenderPipeline::Gpu { rctx, .. } | RenderPipeline::Sw { rctx, .. } => rctx.rctx,
                     };
                     let flags = (f.rc_update)(rctx);
                     let forced = r.force.swap(false, Ordering::Relaxed);
@@ -649,75 +750,82 @@ impl Mpv {
                         data: (&mut info as *mut RenderFrameInfo).cast(),
                     };
                     let info_result = (f.rc_get_info)(rctx, info_param);
-                    let t0 = std::time::Instant::now();
+                    let t0 = Instant::now();
                     let new_picture = if info_result >= 0 {
                         info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
                     } else {
                         flags & RENDER_UPDATE_FRAME != 0
                     };
-                    let picture_serial = if new_picture {
-                        r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
-                    } else {
-                        r.presented_frames.load(Ordering::Relaxed)
-                    };
+                    if new_picture {
+                        r.presented_frames.fetch_add(1, Ordering::Relaxed);
+                    }
                     let frame_id = r.frame_id.fetch_add(1, Ordering::Relaxed) + 1;
-                    sample_tick = sample_tick.wrapping_add(1);
-                    let want_sample = r.sample_enabled.load(Ordering::Relaxed) && sample_tick.is_multiple_of(8);
+                    let want_sample = r.sample_enabled.load(Ordering::Relaxed)
+                        && last_sample.is_none_or(|t| t.elapsed() >= SAMPLE_INTERVAL);
 
-                    match &mut pipeline {
-                        RenderPipeline::Gpu { rctx, ring } => {
+                    let mut gpu_failed = false;
+                    match active {
+                        RenderPipeline::Gpu {
+                            rctx,
+                            ring,
+                            import_failed,
+                        } => {
                             if ring.ensure_size(w, h).is_err() {
-                                continue;
-                            }
-                            let Some((slot_idx, fbo_id)) = ring.acquire_slot() else {
-                                continue;
-                            };
-                            let mut fbo = mpv_opengl_fbo {
-                                fbo: fbo_id,
-                                w: w as c_int,
-                                h: h as c_int,
-                                internal_format: 0,
-                            };
-                            let mut flip_y: c_int = 0;
-                            let mut no_block: c_int = 0;
-                            let mut params = [
-                                mpv_render_param {
-                                    kind: RP_OPENGL_FBO,
-                                    data: (&mut fbo as *mut mpv_opengl_fbo).cast(),
-                                },
-                                mpv_render_param {
-                                    kind: RP_FLIP_Y,
-                                    data: (&mut flip_y as *mut c_int).cast(),
-                                },
-                                mpv_render_param {
-                                    kind: RP_BLOCK_FOR_TARGET_TIME,
-                                    data: (&mut no_block as *mut c_int).cast(),
-                                },
-                                mpv_render_param {
-                                    kind: 0,
-                                    data: std::ptr::null_mut(),
-                                },
-                            ];
-                            let rc = (f.rc_render)(*rctx, params.as_mut_ptr());
-                            crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
-                            crate::perf::add(&crate::perf::MPV_FRAMES, 1);
-                            if rc < 0 {
-                                continue;
-                            }
-                            let sample = want_sample.then(|| {
-                                let rgba = ring.sample_small(slot_idx);
-                                let ambient = average_ambient_rgba(&rgba);
-                                FrameSample {
-                                    width: SAMPLE_W,
-                                    height: SAMPLE_H,
-                                    rgba,
-                                    ambient,
-                                    picture_serial,
+                                gpu_failed = true;
+                            } else if let Some((slot_idx, fbo_id)) = ring.acquire_slot() {
+                                let mut fbo = mpv_opengl_fbo {
+                                    fbo: fbo_id,
+                                    w: w as c_int,
+                                    h: h as c_int,
+                                    internal_format: 0,
+                                };
+                                let mut flip_y: c_int = 0;
+                                let mut no_block: c_int = 0;
+                                let mut params = [
+                                    mpv_render_param {
+                                        kind: RP_OPENGL_FBO,
+                                        data: (&mut fbo as *mut mpv_opengl_fbo).cast(),
+                                    },
+                                    mpv_render_param {
+                                        kind: RP_FLIP_Y,
+                                        data: (&mut flip_y as *mut c_int).cast(),
+                                    },
+                                    mpv_render_param {
+                                        kind: RP_BLOCK_FOR_TARGET_TIME,
+                                        data: (&mut no_block as *mut c_int).cast(),
+                                    },
+                                    mpv_render_param {
+                                        kind: 0,
+                                        data: std::ptr::null_mut(),
+                                    },
+                                ];
+                                let rc = (f.rc_render)(rctx.rctx, params.as_mut_ptr());
+                                crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
+                                crate::perf::add(&crate::perf::MPV_FRAMES, 1);
+                                if rc < 0 {
+                                    continue;
                                 }
-                            });
-                            let dmabuf = ring.finish_slot(slot_idx);
-                            let _ = surface.push_dmabuf(dmabuf, frame_id);
-                            frame_cb(MpvEvent::Frame { picture_serial, sample });
+                                let sample = if want_sample {
+                                    last_sample = Some(Instant::now());
+                                    ring.sample_small(slot_idx).map(|rgba| {
+                                        let ambient = average_ambient_rgba(&rgba);
+                                        FrameSample {
+                                            width: SAMPLE_W,
+                                            height: SAMPLE_H,
+                                            rgba,
+                                            ambient,
+                                        }
+                                    })
+                                } else {
+                                    None
+                                };
+                                let dmabuf = ring.finish_slot(slot_idx, import_failed.clone());
+                                if surface.push_dmabuf(dmabuf, frame_id).is_err() {
+                                    gpu_failed = true;
+                                } else if sample.is_some() {
+                                    frame_cb(MpvEvent::Frame { sample });
+                                }
+                            }
                         }
                         RenderPipeline::Sw {
                             rctx,
@@ -762,7 +870,7 @@ impl Mpv {
                                     data: std::ptr::null_mut(),
                                 },
                             ];
-                            let rc = (f.rc_render)(*rctx, params.as_mut_ptr());
+                            let rc = (f.rc_render)(rctx.rctx, params.as_mut_ptr());
                             crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
                             crate::perf::add(&crate::perf::MPV_FRAMES, 1);
                             if rc < 0 {
@@ -770,14 +878,16 @@ impl Mpv {
                             }
                             let src = std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4);
                             let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
-                            let mut data = Vec::with_capacity(bytes);
-                            for (d, s) in data.spare_capacity_mut()[..bytes].chunks_exact_mut(4).zip(src) {
-                                for (o, b) in d.iter_mut().zip((s | opaque).to_ne_bytes()) {
-                                    o.write(b);
-                                }
+                            let mut data = vec![0u8; bytes];
+                            for (dst, &s) in data.chunks_exact_mut(4).zip(src) {
+                                dst.copy_from_slice(&(s | opaque).to_ne_bytes());
                             }
-                            data.set_len(bytes);
-                            let sample = want_sample.then(|| sample_from_bgra(&data, w, h, picture_serial));
+                            let sample = if want_sample {
+                                last_sample = Some(Instant::now());
+                                Some(sample_from_bgra(&data, w, h))
+                            } else {
+                                None
+                            };
                             let frame = ByteFrame {
                                 width: w,
                                 height: h,
@@ -786,21 +896,26 @@ impl Mpv {
                                 planes: [data, Vec::new()],
                             };
                             let _ = surface.push_bytes(frame, frame_id);
-                            frame_cb(MpvEvent::Frame { picture_serial, sample });
+                            if sample.is_some() {
+                                frame_cb(MpvEvent::Frame { sample });
+                            }
+                        }
+                    }
+
+                    if gpu_failed {
+                        pipeline = None;
+                        match create_sw_pipeline(f, r_handle.0, &r) {
+                            Ok(sw) => {
+                                pipeline = Some(sw);
+                                r.force.store(true, Ordering::Relaxed);
+                            }
+                            Err(_) => break,
                         }
                     }
                 }
-                match pipeline {
-                    RenderPipeline::Gpu { rctx, ring } => {
-                        (f.rc_free)(rctx);
-                        drop(ring);
-                    }
-                    RenderPipeline::Sw { rctx, .. } => {
-                        (f.rc_free)(rctx);
-                    }
-                }
+                drop(pipeline);
             })?;
-            mpv.threads.lock().extend([t1, t2]);
+            mpv.threads.lock().push(t2);
             match ready_rx.recv() {
                 Ok(Ok(())) => Ok(mpv),
                 Ok(Err(e)) => Err(e),
@@ -916,7 +1031,7 @@ impl Mpv {
         let (_, f) = lib().ok()?;
         let n = CString::new(name).ok()?;
         let mut v: f64 = 0.0;
-        let t = std::time::Instant::now();
+        let t = Instant::now();
         let rc = unsafe {
             (f.get_property)(
                 self.h.0,
@@ -925,7 +1040,7 @@ impl Mpv {
                 &mut v as *mut f64 as *mut c_void,
             )
         };
-        if crate::perf::on() && t.elapsed() > std::time::Duration::from_millis(30) {
+        if crate::perf::on() && t.elapsed() > Duration::from_millis(30) {
             eprintln!(
                 "[mpv] slow get {name}: {:?} on {:?}",
                 t.elapsed(),
@@ -939,7 +1054,7 @@ impl Mpv {
         let (_, f) = lib().ok()?;
         let n = CString::new(name).ok()?;
         let mut p: *mut c_char = std::ptr::null_mut();
-        let t = std::time::Instant::now();
+        let t = Instant::now();
         let rc = unsafe {
             (f.get_property)(
                 self.h.0,
@@ -948,7 +1063,7 @@ impl Mpv {
                 &mut p as *mut *mut c_char as *mut c_void,
             )
         };
-        if crate::perf::on() && t.elapsed() > std::time::Duration::from_millis(30) {
+        if crate::perf::on() && t.elapsed() > Duration::from_millis(30) {
             eprintln!(
                 "[mpv] slow get {name}: {:?} on {:?}",
                 t.elapsed(),
