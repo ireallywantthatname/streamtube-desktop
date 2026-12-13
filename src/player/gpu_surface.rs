@@ -312,11 +312,12 @@ unsafe fn load_gl(egl: &EglFns) -> Result<GlFns> {
     }
 }
 
-struct InFlightGuard(Arc<AtomicBool>);
+struct InFlightGuard(Arc<AtomicBool>, Arc<dyn Fn() + Send + Sync>);
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.store(false, Ordering::SeqCst);
+        (self.1)();
     }
 }
 
@@ -789,6 +790,12 @@ impl GpuVideoRing {
         None
     }
 
+    pub fn has_free_slot(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| !s.in_flight.load(Ordering::Acquire))
+    }
+
     unsafe fn sanitize_sample_state(&self) {
         unsafe {
             (self.gl.disable)(GL_SCISSOR_TEST);
@@ -894,7 +901,13 @@ impl GpuVideoRing {
         Some(rgba)
     }
 
-    pub fn finish_slot(&self, slot_idx: usize, import_failed: Arc<AtomicBool>) -> Dmabuf {
+    pub fn finish_slot(
+        &self,
+        slot_idx: usize,
+        import_failed: Arc<AtomicBool>,
+        on_release: Arc<dyn Fn() + Send + Sync>,
+        on_import_failed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Dmabuf {
         let slot = &self.slots[slot_idx];
         let fence_fd = unsafe {
             if let (Some(create_sync), Some(destroy_sync), Some(dup_fd)) = (
@@ -923,11 +936,12 @@ impl GpuVideoRing {
             }
         };
         slot.in_flight.store(true, Ordering::Release);
-        let guard = InFlightGuard(slot.in_flight.clone());
+        let guard = InFlightGuard(slot.in_flight.clone(), on_release);
         let mut dmabuf = Dmabuf::new(slot.buffer.clone()).on_read(move |res| {
             let _guard = guard;
             if res.is_err() {
                 import_failed.store(true, Ordering::Release);
+                on_import_failed();
             }
         });
         if let Some(fd) = fence_fd {
@@ -1034,5 +1048,22 @@ mod tests {
         assert_eq!(GL_PACK_ALIGNMENT, 0x0D05);
         assert_eq!(GL_FRAMEBUFFER_SRGB, 0x8DB9);
         assert_eq!(GL_PIXEL_PACK_BUFFER, 0x88EB);
+    }
+
+    #[test]
+    fn in_flight_guard_clears_flag_before_waking() {
+        let in_flight = Arc::new(AtomicBool::new(true));
+        let observed_free = Arc::new(AtomicBool::new(false));
+        let flag_in_cb = in_flight.clone();
+        let observed_in_cb = observed_free.clone();
+        let guard = InFlightGuard(
+            in_flight.clone(),
+            Arc::new(move || {
+                observed_in_cb.store(!flag_in_cb.load(Ordering::Acquire), Ordering::SeqCst);
+            }),
+        );
+        drop(guard);
+        assert!(!in_flight.load(Ordering::Acquire));
+        assert!(observed_free.load(Ordering::Acquire));
     }
 }

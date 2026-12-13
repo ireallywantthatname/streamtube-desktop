@@ -346,7 +346,19 @@ struct RenderShared {
     frame_id: AtomicU64,
     stop: AtomicBool,
     force: AtomicBool,
+    slot_starved: AtomicBool,
     backend_label: Mutex<String>,
+}
+
+impl RenderShared {
+    fn wake(&self, force: bool) {
+        if force {
+            self.force.store(true, Ordering::Release);
+        }
+        let mut w = self.wake.lock();
+        *w = true;
+        self.cv.notify_one();
+    }
 }
 
 pub struct Mpv {
@@ -622,6 +634,7 @@ impl Mpv {
                 frame_id: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
                 force: AtomicBool::new(false),
+                slot_starved: AtomicBool::new(false),
                 backend_label: Mutex::new("initializing".into()),
             });
 
@@ -725,6 +738,7 @@ impl Mpv {
                         match create_sw_pipeline(f, r_handle.0, &r) {
                             Ok(sw) => {
                                 pipeline = Some(sw);
+                                r.force.store(true, Ordering::Release);
                             }
                             Err(_) => break,
                         }
@@ -736,7 +750,7 @@ impl Mpv {
                         RenderPipeline::Gpu { rctx, .. } | RenderPipeline::Sw { rctx, .. } => rctx.rctx,
                     };
                     let flags = (f.rc_update)(rctx);
-                    let forced = r.force.swap(false, Ordering::Relaxed);
+                    let forced = r.force.swap(false, Ordering::AcqRel);
                     if flags & RENDER_UPDATE_FRAME == 0 && !forced {
                         continue;
                     }
@@ -818,11 +832,32 @@ impl Mpv {
                                 } else {
                                     None
                                 };
-                                let dmabuf = ring.finish_slot(slot_idx, import_failed.clone());
+                                let r_rel = r.clone();
+                                let on_release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                                    if r_rel.slot_starved.swap(false, Ordering::AcqRel) {
+                                        r_rel.wake(true);
+                                    }
+                                });
+                                let r_imp = r.clone();
+                                let on_import_failed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                                    r_imp.wake(true);
+                                });
+                                let dmabuf = ring.finish_slot(
+                                    slot_idx,
+                                    import_failed.clone(),
+                                    on_release,
+                                    on_import_failed,
+                                );
                                 if surface.push_dmabuf(dmabuf, frame_id).is_err() {
                                     gpu_failed = true;
                                 } else if sample.is_some() {
                                     frame_cb(MpvEvent::Frame { sample });
+                                }
+                            } else {
+                                r.force.store(true, Ordering::Release);
+                                r.slot_starved.store(true, Ordering::SeqCst);
+                                if ring.has_free_slot() && r.slot_starved.swap(false, Ordering::AcqRel) {
+                                    r.wake(true);
                                 }
                             }
                         }
@@ -906,7 +941,7 @@ impl Mpv {
                         match create_sw_pipeline(f, r_handle.0, &r) {
                             Ok(sw) => {
                                 pipeline = Some(sw);
-                                r.force.store(true, Ordering::Relaxed);
+                                r.wake(true);
                             }
                             Err(_) => break,
                         }
@@ -942,10 +977,7 @@ impl Mpv {
     }
 
     pub fn redraw(&self) {
-        self.render.force.store(true, Ordering::Relaxed);
-        let mut w = self.render.wake.lock();
-        *w = true;
-        self.render.cv.notify_one();
+        self.render.wake(true);
     }
 
     pub fn presented_frames(&self) -> u64 {
@@ -1185,5 +1217,32 @@ mod linux_loader_tests {
         assert_eq!(RP_SW_FORMAT, 18);
         assert_eq!(RP_SW_STRIDE, 19);
         assert_eq!(RP_SW_POINTER, 20);
+    }
+
+    #[test]
+    fn render_shared_wake_sets_force_and_wake_flags() {
+        use super::RenderShared;
+        use parking_lot::{Condvar, Mutex};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let shared = RenderShared {
+            wake: Mutex::new(false),
+            cv: Condvar::new(),
+            target: Mutex::new((640, 360)),
+            sample_enabled: AtomicBool::new(false),
+            presented_frames: AtomicU64::new(0),
+            frame_id: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            force: AtomicBool::new(false),
+            slot_starved: AtomicBool::new(true),
+            backend_label: Mutex::new("test".into()),
+        };
+
+        if shared.slot_starved.swap(false, Ordering::AcqRel) {
+            shared.wake(true);
+        }
+        assert!(!shared.slot_starved.load(Ordering::Acquire));
+        assert!(shared.force.load(Ordering::Acquire));
+        assert!(*shared.wake.lock());
     }
 }
