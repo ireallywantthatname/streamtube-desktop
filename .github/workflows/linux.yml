@@ -2,7 +2,7 @@ name: Linux build
 
 on:
   push:
-    branches: [release/development]
+    branches: [main, release/development]
     paths: ["src/**", "Cargo.toml", "Cargo.lock", "packaging/linux/**", ".github/workflows/linux.yml"]
   pull_request:
   workflow_dispatch:
@@ -83,10 +83,22 @@ jobs:
           deb_deps=()
           IFS=',' read -ra parts <<< "$shlibs"
           for d in "${parts[@]}"; do d=$(echo "$d" | xargs); [ -n "$d" ] && deb_deps+=(--depends "$d"); done
-          fpm "${common[@]}" -t deb -p dist/ "${deb_deps[@]}" --depends "libmpv2 | libmpv1" --deb-recommends yt-dlp --deb-recommends ffmpeg usr
+          fpm "${common[@]}" -t deb -p dist/ "${deb_deps[@]}" \
+            --depends "libmpv2 | libmpv1" \
+            --depends "libvulkan1" \
+            --depends "libegl1" \
+            --depends "libgbm1" \
+            --depends "libxkbcommon0" \
+            --depends "libwayland-client0 | libxcb1" \
+            --deb-recommends yt-dlp --deb-recommends ffmpeg usr
 
           mpv_rpm_dep='(libmpv.so.2()(64bit) or libmpv.so.1()(64bit))'
-          fpm "${common[@]}" -t rpm -p dist/ --rpm-autoreqprov --depends "$mpv_rpm_dep" usr
+          fpm "${common[@]}" -t rpm -p dist/ --rpm-autoreqprov \
+            --depends "$mpv_rpm_dep" \
+            --depends "libvulkan.so.1()(64bit)" \
+            --depends "libEGL.so.1()(64bit)" \
+            --depends "libgbm.so.1()(64bit)" \
+            --depends "libxkbcommon.so.0()(64bit)" usr
 
           for f in dist/*.deb; do [ "$f" = "dist/streamtube_${version}_amd64.deb" ] || mv "$f" "dist/streamtube_${version}_amd64.deb"; done
           for f in dist/*.rpm; do [ "$f" = "dist/streamtube-${version}.x86_64.rpm" ] || mv "$f" "dist/streamtube-${version}.x86_64.rpm"; done

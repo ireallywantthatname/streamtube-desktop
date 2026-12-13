@@ -16,6 +16,7 @@
           mpv-unwrapped
           vulkan-loader
           libGL
+          libgbm
           mesa
           wayland
           libxkbcommon
@@ -27,9 +28,6 @@
           fontconfig
           freetype
           noto-fonts
-          openssl
-          zstd
-          sqlite
         ];
       in {
         packages.default = pkgs.rustPlatform.buildRustPackage {
@@ -40,6 +38,9 @@
 
           cargoLock = {
             lockFile = ./Cargo.lock;
+            outputHashes = {
+              "rune-0.0.1" = "sha256-fGJNTdU6MIxJ70kqmKyH/pwfzgYAYXvOjZVYUkofHm4=";
+            };
           };
 
           nativeBuildInputs = with pkgs; [
@@ -61,10 +62,8 @@
             libxi
             vulkan-headers
             vulkan-loader
+            libgbm
             mesa
-            openssl
-            zstd
-            sqlite
           ];
 
           doCheck = false;

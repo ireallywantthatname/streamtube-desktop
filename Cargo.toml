@@ -23,14 +23,12 @@ if-addrs = { version = "0.15", features = ["link-local"] }
 libloading = "0.9"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 futures = "0.3"
-smallvec = "1"
 unicode-linebreak = "0.1"
 unicode-segmentation = "1"
 rand = "0.9"
 open = "5"
 rquickjs = "0.14"
 zbus = { version = "5", default-features = false, features = ["async-io"] }
-libc = "0.2"
 
 [profile.dev]
 debug = "line-tables-only"
