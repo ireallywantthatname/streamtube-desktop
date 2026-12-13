@@ -510,10 +510,10 @@ impl AppState {
         state
     }
 
-    pub fn refresh_store_caches(&mut self) {
+    pub fn refresh_store_caches(&mut self) -> bool {
         let gen_now = store::generation();
         if self.store_gen == gen_now {
-            return;
+            return false;
         }
         self.store_gen = gen_now;
         self.cached_progress = store::progress_map();
@@ -532,16 +532,18 @@ impl AppState {
                 .collect();
             self.cached_playlist_items.insert(pl.id, ids);
         }
+        true
     }
 
-    pub fn refresh_tool_caches(&mut self) {
+    pub fn refresh_tool_caches(&mut self) -> bool {
         let gen_now = crate::downloads::tools_generation();
         if self.cached_tools_gen == gen_now {
-            return;
+            return false;
         }
         self.cached_tools_gen = gen_now;
         self.cached_ytdlp = crate::api::streams::ytdlp_path();
         self.cached_ffmpeg = crate::downloads::ffmpeg_path();
+        true
     }
 
     pub fn close_modal(&mut self) {

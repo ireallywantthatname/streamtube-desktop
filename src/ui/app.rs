@@ -220,8 +220,12 @@ pub fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    s.refresh_store_caches();
-    s.refresh_tool_caches();
+    if s.refresh_store_caches() {
+        changed = true;
+    }
+    if s.refresh_tool_caches() {
+        changed = true;
+    }
 
     if !s.history_sync_in_flight && !crate::incognito::active() {
         let should_sync = s
@@ -2501,5 +2505,63 @@ mod shortcut_tests {
         store::update_settings(|st| {
             st.blocked_channels.retain(|(id, _)| id != cid);
         });
+    }
+
+    #[test]
+    fn refresh_store_caches_tracks_playlist_and_history_mutations() {
+        use crate::api::types::VideoItem;
+        use crate::store;
+
+        let _lock = store::HISTORY_TEST_LOCK.lock();
+        let mut s = super::AppState::new();
+        assert!(!s.refresh_store_caches());
+
+        let pl_id = store::playlist_create("cache-refresh-test");
+        assert!(s.refresh_store_caches());
+        assert!(!s.refresh_store_caches());
+        assert_eq!(
+            s.cached_playlists.iter().find(|p| p.id == pl_id).map(|p| p.count),
+            Some(0)
+        );
+
+        let vid = VideoItem {
+            id: "cache-refresh-vid".into(),
+            title: "Cache Refresh".into(),
+            duration_secs: Some(120),
+            ..Default::default()
+        };
+        store::playlist_add(pl_id, &vid);
+        assert!(s.refresh_store_caches());
+        assert!(
+            s.cached_playlist_items
+                .get(&pl_id)
+                .is_some_and(|set| set.contains(&vid.id))
+        );
+        assert_eq!(
+            s.cached_playlists.iter().find(|p| p.id == pl_id).map(|p| p.count),
+            Some(1)
+        );
+
+        store::playlist_remove(pl_id, &vid.id);
+        assert!(s.refresh_store_caches());
+        assert!(
+            s.cached_playlist_items
+                .get(&pl_id)
+                .is_some_and(|set| !set.contains(&vid.id))
+        );
+        assert_eq!(
+            s.cached_playlists.iter().find(|p| p.id == pl_id).map(|p| p.count),
+            Some(0)
+        );
+
+        store::history_add(&vid);
+        assert!(s.refresh_store_caches());
+        store::history_progress(&vid.id, 35.0, 120.0);
+        assert!(s.refresh_store_caches());
+        assert_eq!(s.cached_progress.get(&vid.id).copied(), Some((35.0, 120.0)));
+
+        store::history_remove(&vid.id);
+        store::playlist_delete(pl_id);
+        assert!(s.refresh_store_caches());
     }
 }

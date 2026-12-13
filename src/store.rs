@@ -640,11 +640,11 @@ fn save_setting_json<T: Serialize>(key: &str, v: &T) -> Result<()> {
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn generation() -> u64 {
-    GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+    GENERATION.load(Ordering::Acquire)
 }
 
 fn bump_generation() {
-    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Release);
 }
 
 pub fn kv_get(key: &str) -> Option<String> {
@@ -792,6 +792,8 @@ pub fn history_add(v: &VideoItem) {
     })();
     if let Err(error) = result {
         eprintln!("streamtube: could not save watch history: {error}");
+    } else {
+        bump_generation();
     }
 }
 
@@ -801,11 +803,13 @@ pub fn history_fill_details(v: &VideoItem) {
     }
     let Ok(j) = serde_json::to_string(v) else { return };
     let conn = db().lock();
-    if let Err(error) = conn.execute(
+    match conn.execute(
         "UPDATE history SET json=?2 WHERE video_id=?1 AND json_extract(json, '$.title') = ''",
         params![v.id, j],
     ) {
-        eprintln!("streamtube: could not update watch history: {error}");
+        Ok(n) if n > 0 => bump_generation(),
+        Ok(_) => {}
+        Err(error) => eprintln!("streamtube: could not update watch history: {error}"),
     }
 }
 
@@ -819,7 +823,7 @@ fn migrate_history_sync(conn: &Connection) {
     }
 }
 
-fn write_local_progress(conn: &mut Connection, video_id: &str, progress: f64, duration: f64, now_ms: i64) -> Result<()> {
+fn write_local_progress(conn: &mut Connection, video_id: &str, progress: f64, duration: f64, now_ms: i64) -> Result<bool> {
     let tx = conn.transaction()?;
     let updated = tx.execute(
         "UPDATE history SET progress=?2, duration=?3
@@ -837,16 +841,17 @@ fn write_local_progress(conn: &mut Connection, video_id: &str, progress: f64, du
         )?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(updated > 0)
 }
 
 pub fn history_progress(video_id: &str, progress: f64, duration: f64) {
     if crate::incognito::active() || !settings_snapshot().history_enabled || !progress.is_finite() || progress < 0.0 || !duration.is_finite() || duration < 0.0 {
         return;
     }
-    let result = write_local_progress(&mut db().lock(), video_id, progress, duration, chrono::Utc::now().timestamp_millis());
-    if let Err(error) = result {
-        eprintln!("streamtube: could not save playback position: {error}");
+    match write_local_progress(&mut db().lock(), video_id, progress, duration, chrono::Utc::now().timestamp_millis()) {
+        Ok(true) => bump_generation(),
+        Ok(false) => {}
+        Err(error) => eprintln!("streamtube: could not save playback position: {error}"),
     }
 }
 
@@ -945,7 +950,10 @@ pub fn history_merge_remote(
     if history_recording_revision() != Some(recording_revision) {
         return Ok(());
     }
-    merge_remote_history(&mut db().lock(), &account.to_string(), entries, protected_video, requested_at, offset)
+    if merge_remote_history(&mut db().lock(), &account.to_string(), entries, protected_video, requested_at, offset)? {
+        bump_generation();
+    }
+    Ok(())
 }
 
 fn merge_remote_history(
@@ -955,10 +963,11 @@ fn merge_remote_history(
     protected_video: Option<&str>,
     requested_at: i64,
     offset: usize,
-) -> Result<()> {
+) -> Result<bool> {
     const LOCAL_GRACE_MS: i64 = 30_000;
     const LOCAL_ECHO_WINDOW_MS: i64 = 15 * 60 * 1000;
     const LOCAL_ECHO_MARGIN_SECS: f64 = 10.0;
+    let mut changed = false;
     let tx = conn.transaction()?;
     {
         let mut local = tx.prepare("SELECT progress FROM history WHERE video_id=?1")?;
@@ -1056,10 +1065,11 @@ fn merge_remote_history(
             let duration = entry.video.duration_secs.unwrap_or(0) as f64;
             let watched_at = requested_at / 1000 - (offset + index) as i64;
             save.execute(params![id, json, watched_at, accepted.map(|p| p.seconds), duration])?;
+            changed = true;
         }
     }
     tx.commit()?;
-    Ok(())
+    Ok(changed)
 }
 
 pub fn history_remove(video_id: &str) {
@@ -1076,8 +1086,11 @@ pub(crate) fn try_history_remove(video_id: &str) -> Result<()> {
          ON CONFLICT(video_id) DO UPDATE SET removed=1, local_updated_at=excluded.local_updated_at, local_min=NULL, local_max=NULL",
         params![video_id, chrono::Utc::now().timestamp_millis()],
     )?;
-    tx.execute("DELETE FROM history WHERE video_id=?1", [video_id])?;
+    let deleted = tx.execute("DELETE FROM history WHERE video_id=?1", [video_id])?;
     tx.commit()?;
+    if deleted > 0 {
+        bump_generation();
+    }
     Ok(())
 }
 
@@ -1097,6 +1110,8 @@ pub fn history_clear() {
     })();
     if let Err(error) = result {
         eprintln!("streamtube: could not clear watch history: {error}");
+    } else {
+        bump_generation();
     }
 }
 
@@ -1395,18 +1410,29 @@ pub fn playlist_add(id: i64, v: &VideoItem) {
         .query_row("SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id=?1", [id], |r| r.get(0))
         .unwrap_or(0);
     if let Ok(j) = serde_json::to_string(v) {
-        let _ = conn.execute(
-            "INSERT OR IGNORE INTO playlist_items VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, v.id, j, crate::api::json::now(), pos],
-        );
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO playlist_items VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, v.id, j, crate::api::json::now(), pos],
+            )
+            .unwrap_or(0);
+        if inserted > 0 {
+            bump_generation();
+        }
     }
 }
 
 pub fn playlist_remove(id: i64, video_id: &str) {
-    let _ = db().lock().execute(
-        "DELETE FROM playlist_items WHERE playlist_id=?1 AND video_id=?2",
-        params![id, video_id],
-    );
+    let deleted = db()
+        .lock()
+        .execute(
+            "DELETE FROM playlist_items WHERE playlist_id=?1 AND video_id=?2",
+            params![id, video_id],
+        )
+        .unwrap_or(0);
+    if deleted > 0 {
+        bump_generation();
+    }
 }
 
 pub fn playlist_contains(id: i64, video_id: &str) -> bool {
@@ -1438,6 +1464,7 @@ pub fn playlist_move(id: i64, video_id: &str, delta: i64) {
             params![id, vid, i as i64],
         );
     }
+    bump_generation();
 }
 
 pub fn saved_playlists() -> Vec<crate::api::types::PlaylistItem> {
@@ -1729,11 +1756,15 @@ mod watched_tests {
 }
 
 #[cfg(test)]
+pub(crate) static HISTORY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod progress_queue_tests {
     use super::*;
 
     #[test]
     fn queued_progress_writes_land_in_order() {
+        let _lock = HISTORY_TEST_LOCK.lock();
         let v = crate::api::types::VideoItem { id: "queued-progress".into(), ..Default::default() };
         history_add(&v);
         for i in 1..=50 {
@@ -1775,5 +1806,70 @@ mod playlist_delete_tests {
         playlist_delete(custom_id);
         assert!(!playlists().iter().any(|p| p.id == custom_id));
         assert!(!playlist_contains(custom_id, &vid.id));
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+    use crate::api::history::{Entry, Position};
+
+    #[test]
+    fn playlist_and_history_mutations_bump_generation() {
+        let _lock = HISTORY_TEST_LOCK.lock();
+        let pl_id = playlist_create("gen-test-pl");
+        let vid = VideoItem {
+            id: "gen-test-vid".into(),
+            title: String::new(),
+            duration_secs: Some(300),
+            ..Default::default()
+        };
+
+        let g0 = generation();
+        playlist_add(pl_id, &vid);
+        let g1 = generation();
+        assert!(g1 > g0);
+
+        playlist_remove(pl_id, &vid.id);
+        let g2 = generation();
+        assert!(g2 > g1);
+
+        history_add(&vid);
+        let g3 = generation();
+        assert!(g3 > g2);
+
+        history_progress(&vid.id, 45.0, 300.0);
+        let g4 = generation();
+        assert!(g4 > g3);
+
+        let rev = history_recording_revision().expect("history recording active");
+        let remote_vid = VideoItem {
+            id: "gen-test-remote-vid".into(),
+            title: "Remote Video".into(),
+            duration_secs: Some(200),
+            ..Default::default()
+        };
+        let entry = Entry {
+            video: remote_vid.clone(),
+            progress: Some(Position {
+                seconds: 50.0,
+                precision: 1.0,
+            }),
+            removal_token: None,
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        history_merge_remote(999_001, &[entry], None, now_ms, 0, rev).unwrap();
+        let g5 = generation();
+        assert!(g5 > g4);
+
+        history_remove(&vid.id);
+        let g6 = generation();
+        assert!(g6 > g5);
+
+        history_clear();
+        let g7 = generation();
+        assert!(g7 > g6);
+
+        playlist_delete(pl_id);
     }
 }
