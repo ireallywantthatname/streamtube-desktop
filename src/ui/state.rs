@@ -345,6 +345,7 @@ pub struct AppState {
     pub music_now_playing: bool,
     pub miniplayer_open: bool,
     pub pip_open: bool,
+    pub pip_player_id: Option<u64>,
     pub pip_hovered: bool,
     pub search_edit: TextEdit,
     pub search_focused: bool,
@@ -443,6 +444,7 @@ impl AppState {
             music_now_playing: false,
             miniplayer_open: false,
             pip_open: false,
+            pip_player_id: None,
             pip_hovered: false,
             search_edit: TextEdit::new(""),
             search_focused: false,
@@ -722,6 +724,16 @@ impl AppState {
         }
     }
 
+    pub fn player_by_id(&self, pid: u64) -> Option<&Player> {
+        if self.shared_player.id == pid {
+            return Some(&self.shared_player);
+        }
+        self.tabs
+            .iter()
+            .filter_map(|t| t.player.as_ref())
+            .find(|p| p.id == pid)
+    }
+
     pub fn player_by_id_mut(&mut self, pid: u64) -> Option<&mut Player> {
         if self.shared_player.id == pid {
             return Some(&mut self.shared_player);
@@ -730,6 +742,25 @@ impl AppState {
             .iter_mut()
             .filter_map(|t| t.player.as_mut())
             .find(|p| p.id == pid)
+    }
+
+    pub fn pip_player(&self) -> &Player {
+        self.pip_player_id
+            .and_then(|pid| self.player_by_id(pid))
+            .unwrap_or_else(|| self.player())
+    }
+
+    pub fn pip_player_mut(&mut self) -> &mut Player {
+        if let Some(pid) = self.pip_player_id {
+            if self.player_by_id(pid).is_some() {
+                return self.player_by_id_mut(pid).unwrap();
+            }
+        }
+        self.player_mut()
+    }
+
+    pub fn is_pip_player(&self, pid: u64) -> bool {
+        self.pip_open && self.pip_player_id == Some(pid)
     }
 
     pub fn all_players_mut(&mut self) -> Vec<&mut Player> {
@@ -959,6 +990,7 @@ impl AppState {
                 && !self.player().paused
                 && !self.music_mode
                 && !self.pip_open
+                && !self.miniplayer_open
             {
                 if s.miniplayer_on_leave {
                     self.miniplayer_open = true;
@@ -1095,6 +1127,14 @@ impl AppState {
         }
         let mut removed = self.tabs.remove(idx);
         if let Some(p) = &mut removed.player {
+            if Some(p.id) == self.pip_player_id {
+                if let Some(h) = self.pip_handle.take() {
+                    h.close();
+                }
+                self.pip_open = false;
+                self.pip_player_id = None;
+                self.pip_hovered = false;
+            }
             p.stop();
         } else {
             let removed_vid = match removed.route() {

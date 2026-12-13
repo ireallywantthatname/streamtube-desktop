@@ -41,7 +41,9 @@ pub fn playback_error_message(error: &str) -> String {
 
 pub fn player_view(s: &AppState, width: f32, height: f32, p: Pal, compact: bool) -> El {
     let pl = s.player();
-    pl.update_render_size(width, height, s.scale_factor);
+    if !s.is_pip_player(pl.id) {
+        pl.update_render_size(width, height, s.scale_factor);
+    }
     let settings = store::settings_snapshot();
     let parsed_mode = aspect::Mode::parse(&settings.aspect_mode);
     let mode = if compact {

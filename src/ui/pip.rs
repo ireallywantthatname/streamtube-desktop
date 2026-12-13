@@ -16,9 +16,17 @@ pub fn toggle(s: &mut AppState, tx: &mut Tx) {
             open_floating(s, tx);
         }
     } else {
+        if !s.miniplayer_open && s.player().video.is_none() {
+            return;
+        }
         s.miniplayer_open = !s.miniplayer_open;
         if s.miniplayer_open && matches!(s.tab().route(), Route::Watch { .. }) {
-            if s.tab().history.can_back() {
+            let can_go_back_non_video = s
+                .tab()
+                .history
+                .peek_back()
+                .is_some_and(|r| !matches!(r, Route::Watch { .. } | Route::Shorts(_)));
+            if can_go_back_non_video {
                 s.go_back(tx);
             } else {
                 s.navigate(Route::Home, tx);
@@ -28,9 +36,10 @@ pub fn toggle(s: &mut AppState, tx: &mut Tx) {
 }
 
 pub fn open_floating(s: &mut AppState, tx: &mut Tx) {
-    if s.pip_open {
+    if s.pip_open || s.player().video.is_none() {
         return;
     }
+    let owner_pid = s.player().id;
     let mut opts = WindowOptions::default().resize_edges(ResizeEdges::Always);
     opts.borderless = true;
     opts.always_on_top = true;
@@ -41,11 +50,13 @@ pub fn open_floating(s: &mut AppState, tx: &mut Tx) {
         .on_close(|s: &mut AppState, _| {
             s.pip_open = false;
             s.pip_handle = None;
+            s.pip_player_id = None;
             s.pip_hovered = false;
         })
         .options(opts);
     let handle = tx.open_shared_window(spec);
     s.pip_handle = Some(handle);
+    s.pip_player_id = Some(owner_pid);
     s.pip_open = true;
     s.miniplayer_open = false;
 }
@@ -55,6 +66,7 @@ pub fn close_floating(s: &mut AppState, _tx: &mut Tx) {
         h.close();
     }
     s.pip_open = false;
+    s.pip_player_id = None;
     s.pip_hovered = false;
 }
 
@@ -66,22 +78,22 @@ fn pip_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Left => {
             let step = store::settings_snapshot().seek_step as f64;
-            s.player_mut().seek_by(-step);
+            s.pip_player_mut().seek_by(-step);
             true
         }
         Key::Right => {
             let step = store::settings_snapshot().seek_step as f64;
-            s.player_mut().seek_by(step);
+            s.pip_player_mut().seek_by(step);
             true
         }
         Key::Text(k) if !ev.mods.ctrl && !ev.mods.alt => {
             match super::app::shortcut_key(k).to_ascii_lowercase().as_str() {
                 " " | "k" => {
-                    s.player_mut().toggle_pause();
+                    s.pip_player_mut().toggle_pause();
                     true
                 }
                 "m" => {
-                    s.player_mut().toggle_mute();
+                    s.pip_player_mut().toggle_mute();
                     true
                 }
                 "i" => {
@@ -98,7 +110,7 @@ fn pip_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn pip_window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = Pal::from_settings(cx.system_dark());
     let (w, h) = (cx.window_width().max(280.0), cx.window_height().max(158.0));
-    let pl = s.player();
+    let pl = s.pip_player();
     if !pl.audio_only {
         pl.update_render_size(w, h, s.scale_factor);
     }
@@ -145,7 +157,7 @@ fn pip_window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                             "pip-play",
                             if paused_or_eof { "play-fill" } else { "pause-fill" },
                             if paused_or_eof { t("Play") } else { t("Pause") },
-                            |s: &mut AppState, _| s.player_mut().toggle_pause(),
+                            |s: &mut AppState, _| s.pip_player_mut().toggle_pause(),
                         ))
                         .child(pip_btn(
                             "pip-next",
@@ -237,7 +249,7 @@ pub fn in_app_miniplayer(s: &AppState, vw: f32, vh: f32, p: Pal) -> El {
                             if paused_or_eof { "play-fill" } else { "pause-fill" },
                             if paused_or_eof { t("Play") } else { t("Pause") },
                             p,
-                            |s: &mut AppState, _| s.player_mut().toggle_pause(),
+                            |s: &mut AppState, _| s.pip_player_mut().toggle_pause(),
                         ))
                         .child(mini_btn("mp-close", "x", t("Close"), p, |s: &mut AppState, _| {
                             s.miniplayer_open = false;

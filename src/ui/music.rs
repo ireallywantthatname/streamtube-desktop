@@ -216,7 +216,7 @@ pub fn now_playing_view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         );
     };
     let art_size = (width * 0.34).clamp(240.0, 440.0);
-    if !pl.audio_only {
+    if !pl.audio_only && !s.is_pip_player(pl.id) {
         pl.update_render_size(art_size, art_size, s.scale_factor);
     }
     let mut visual = el()

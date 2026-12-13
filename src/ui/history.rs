@@ -36,6 +36,10 @@ impl NavHistory {
         self.index > 0
     }
 
+    pub fn peek_back(&self) -> Option<&Route> {
+        self.index.checked_sub(1).and_then(|i| self.entries.get(i))
+    }
+
     pub fn can_forward(&self) -> bool {
         self.index + 1 < self.entries.len()
     }

@@ -81,7 +81,9 @@ pub fn view(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     let card_h = (height - 48.0).clamp(420.0, 820.0);
     let card_w = (card_h * 9.0 / 16.0).clamp(240.0, 460.0);
     let pl = s.player();
-    pl.update_render_size(card_w, card_h, s.scale_factor);
+    if !s.is_pip_player(pl.id) {
+        pl.update_render_size(card_w, card_h, s.scale_factor);
+    }
     let paused_or_eof = pl.paused || pl.eof;
     let v_dl = cur.clone();
     let v_watch = cur.clone();

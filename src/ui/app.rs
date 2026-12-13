@@ -331,15 +331,15 @@ pub fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
 
     let active_route = s.tab().route();
     let active_shows_video = matches!(active_route, Route::Watch { .. } | Route::Shorts(_))
-        || s.pip_open
         || s.miniplayer_open
         || s.music_now_playing;
     let active_uses_own = s.tabs[active_idx].player.is_some();
+    let pip_pid = s.pip_open.then_some(s.pip_player_id).flatten();
     s.shared_player
-        .set_video_visible(!active_uses_own && active_shows_video);
+        .set_video_visible((!active_uses_own && active_shows_video) || pip_pid == Some(s.shared_player.id));
     for (i, tab) in s.tabs.iter_mut().enumerate() {
         if let Some(p) = &mut tab.player {
-            p.set_video_visible(i == active_idx && active_shows_video);
+            p.set_video_visible((i == active_idx && active_shows_video) || pip_pid == Some(p.id));
         }
     }
 
@@ -2783,5 +2783,136 @@ mod shortcut_tests {
             rt.state.tab().route(),
             Route::Watch { ref id, playlist: Some(ref pl), .. } if id == "v0" && pl == "PL500"
         ));
+    }
+
+    struct PipTestSettingsGuard {
+        prev_pip_always_on_top: bool,
+        prev_miniplayer_on_leave: bool,
+        prev_independent: bool,
+    }
+
+    impl PipTestSettingsGuard {
+        fn new(pip_always_on_top: bool, miniplayer_on_leave: bool, independent: bool) -> Self {
+            let snap = crate::store::settings_snapshot();
+            let guard = Self {
+                prev_pip_always_on_top: snap.pip_always_on_top,
+                prev_miniplayer_on_leave: snap.miniplayer_on_leave,
+                prev_independent: snap.independent_tab_playback,
+            };
+            crate::store::update_settings(|st| {
+                st.pip_always_on_top = pip_always_on_top;
+                st.miniplayer_on_leave = miniplayer_on_leave;
+                st.independent_tab_playback = independent;
+            });
+            guard
+        }
+    }
+
+    impl Drop for PipTestSettingsGuard {
+        fn drop(&mut self) {
+            crate::store::update_settings(|st| {
+                st.pip_always_on_top = self.prev_pip_always_on_top;
+                st.miniplayer_on_leave = self.prev_miniplayer_on_leave;
+                st.independent_tab_playback = self.prev_independent;
+            });
+        }
+    }
+
+    #[test]
+    fn miniplayer_toggle_preserves_playback_and_avoids_previous_watch() {
+        use super::{AppState, Route, pip, view};
+        use crate::api::types::VideoItem;
+        use crate::ui::state::WatchData;
+        use rune::{Env, Runtime};
+
+        let _lock = crate::store::HISTORY_TEST_LOCK.lock();
+        let _guard = PipTestSettingsGuard::new(false, false, false);
+        let mut rt = Runtime::new(AppState::new(), view, (1440.0, 900.0), Env::new(true, 1.0));
+
+        rt.update(|s, tx| {
+            s.tab_mut().watch = WatchData {
+                video_id: "vid1".into(),
+                ..Default::default()
+            };
+            s.navigate(
+                Route::Watch {
+                    id: "vid1".into(),
+                    playlist: None,
+                    start: None,
+                },
+                tx,
+            );
+            s.tab_mut().watch = WatchData {
+                video_id: "vid2".into(),
+                ..Default::default()
+            };
+            s.navigate(
+                Route::Watch {
+                    id: "vid2".into(),
+                    playlist: None,
+                    start: None,
+                },
+                tx,
+            );
+            s.player_mut().video = Some(VideoItem {
+                id: "vid2".into(),
+                title: "Video 2".into(),
+                ..Default::default()
+            });
+            s.player_mut().paused = false;
+
+            pip::toggle(s, tx);
+            assert!(s.miniplayer_open);
+            assert_eq!(s.tab().route(), Route::Home);
+            assert_eq!(
+                s.player().video.as_ref().map(|v| v.id.as_str()),
+                Some("vid2")
+            );
+        });
+    }
+
+    #[test]
+    fn pip_owner_tracks_independent_tab_and_skips_main_render_resize() {
+        use super::{AppState, Route, view};
+        use crate::api::types::VideoItem;
+        use crate::player::view::player_view;
+        use crate::ui::{Pal, music, pages};
+        use rune::{Env, Runtime};
+
+        let _lock = crate::store::HISTORY_TEST_LOCK.lock();
+        let _guard = PipTestSettingsGuard::new(true, false, true);
+        let mut rt = Runtime::new(AppState::new(), view, (1440.0, 900.0), Env::new(true, 1.0));
+
+        rt.update(|s, _| {
+            let pid0 = s.player().id;
+            s.player_mut().video = Some(VideoItem {
+                id: "pip-vid".into(),
+                title: "PiP Video".into(),
+                ..Default::default()
+            });
+            s.player_mut().update_render_size(480.0, 270.0, 1.0);
+            let pip_size = s.player().render_frame_size();
+            s.pip_open = true;
+            s.pip_player_id = Some(pid0);
+
+            let pal = Pal::from_settings(true);
+            let _ = player_view(s, 1280.0, 720.0, pal, false);
+            let _ = music::now_playing_view(s, 1280.0, 720.0, pal);
+            s.tab_mut().shorts.items = vec![VideoItem {
+                id: "pip-vid".into(),
+                is_short: true,
+                ..Default::default()
+            }];
+            let _ = pages::shorts::view(s, 1280.0, 720.0, pal);
+            assert_eq!(s.player().render_frame_size(), pip_size);
+
+            s.open_tab(Route::Home, true);
+            assert_ne!(s.player().id, pid0);
+            assert_eq!(s.pip_player().id, pid0);
+            assert_eq!(
+                s.pip_player().video.as_ref().map(|v| v.id.as_str()),
+                Some("pip-vid")
+            );
+        });
     }
 }
