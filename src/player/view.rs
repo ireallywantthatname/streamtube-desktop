@@ -381,6 +381,34 @@ fn feedback_overlay(fb: KeyboardFeedback, volume: f64, width: f32, height: f32, 
         .child(pill)
 }
 
+fn annotation_box(
+    ann_x: f32,
+    ann_y: f32,
+    ann_w: f32,
+    ann_h: f32,
+    width: f32,
+    height: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let x = if ann_x.is_finite() { ann_x } else { 0.0 };
+    let y = if ann_y.is_finite() { ann_y } else { 0.0 };
+    let w = if ann_w.is_finite() { ann_w } else { 0.0 };
+    let h = if ann_h.is_finite() { ann_h } else { 0.0 };
+    let min_w = 60.0f32.min(width);
+    let min_h = 24.0f32.min(height);
+    let max_x = (width - min_w).max(0.0);
+    let max_y = (height - min_h).max(0.0);
+    let ax = (x * width).clamp(0.0, max_x);
+    let ay = (y * height).clamp(0.0, max_y);
+    let max_w = (width - ax).max(min_w);
+    let max_h = (height - ay).max(min_h);
+    let aw = (w * width).clamp(min_w, max_w);
+    let ah = (h * height).clamp(min_h, max_h);
+    Some((ax, ay, aw, ah))
+}
+
 fn annotations_overlay(s: &AppState, rect: (f32, f32, f32, f32), p: Pal) -> El {
     let pl = s.player();
     let t_now = pl.time;
@@ -393,10 +421,9 @@ fn annotations_overlay(s: &AppState, rect: (f32, f32, f32, f32), p: Pal) -> El {
         if !ann.visible_at(t_now) || ann.text.trim().is_empty() {
             continue;
         }
-        let ax = (ann.x * width).clamp(0.0, (width - 40.0).max(0.0));
-        let ay = (ann.y * height).clamp(0.0, (height - 24.0).max(0.0));
-        let aw = (ann.w * width).clamp(60.0, width - ax);
-        let ah = (ann.h * height).clamp(24.0, height - ay);
+        let Some((ax, ay, aw, ah)) = annotation_box(ann.x, ann.y, ann.w, ann.h, width, height) else {
+            continue;
+        };
         let bg = Color::srgb(ann.bg).alpha(ann.bg_alpha.clamp(0.25, 0.92));
         let fg = Color::srgb(ann.fg);
         let mut box_el = el()
@@ -1333,5 +1360,64 @@ mod playback_error_tests {
     fn keeps_unrelated_playback_errors() {
         let error = "Playback error: invalid parameter";
         assert_eq!(playback_error_message(error), error);
+    }
+}
+
+#[cfg(test)]
+mod annotation_box_tests {
+    use super::annotation_box;
+
+    #[test]
+    fn places_normal_annotation_inside_viewport() {
+        let (ax, ay, aw, ah) = annotation_box(0.125, 0.25, 0.375, 0.25, 1280.0, 720.0).unwrap();
+        assert_eq!(ax, 160.0);
+        assert_eq!(ay, 180.0);
+        assert_eq!(aw, 480.0);
+        assert_eq!(ah, 180.0);
+    }
+
+    #[test]
+    fn clamps_near_edge_without_panicking() {
+        let (ax, ay, aw, ah) = annotation_box(0.99, 0.99, 0.25, 0.2, 640.0, 360.0).unwrap();
+        assert!(ax >= 0.0 && ax + aw <= 640.0);
+        assert!(ay >= 0.0 && ay + ah <= 360.0);
+        assert!(aw >= 60.0);
+        assert!(ah >= 24.0);
+    }
+
+    #[test]
+    fn clamps_in_tiny_container_without_panicking() {
+        let (ax, ay, aw, ah) = annotation_box(0.8, 0.9, 0.5, 0.5, 30.0, 10.0).unwrap();
+        assert_eq!(ax, 0.0);
+        assert_eq!(ay, 0.0);
+        assert_eq!(aw, 30.0);
+        assert_eq!(ah, 10.0);
+    }
+
+    #[test]
+    fn rejects_non_positive_or_non_finite_container_dimensions() {
+        assert!(annotation_box(0.1, 0.1, 0.2, 0.2, 0.0, 100.0).is_none());
+        assert!(annotation_box(0.1, 0.1, 0.2, 0.2, 100.0, 0.0).is_none());
+        assert!(annotation_box(0.1, 0.1, 0.2, 0.2, -10.0, 100.0).is_none());
+        assert!(annotation_box(0.1, 0.1, 0.2, 0.2, f32::NAN, 100.0).is_none());
+        assert!(annotation_box(0.1, 0.1, 0.2, 0.2, 100.0, f32::INFINITY).is_none());
+    }
+
+    #[test]
+    fn handles_non_finite_annotation_coordinates_safely() {
+        let (ax, ay, aw, ah) = annotation_box(
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            320.0,
+            180.0,
+        )
+        .unwrap();
+        assert!(ax.is_finite() && ay.is_finite() && aw.is_finite() && ah.is_finite());
+        assert_eq!(ax, 0.0);
+        assert_eq!(ay, 0.0);
+        assert_eq!(aw, 60.0);
+        assert_eq!(ah, 24.0);
     }
 }
