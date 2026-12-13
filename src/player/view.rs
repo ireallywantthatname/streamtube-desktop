@@ -41,12 +41,14 @@ pub fn playback_error_message(error: &str) -> String {
 
 pub fn player_view(s: &AppState, width: f32, height: f32, p: Pal, compact: bool) -> El {
     let pl = s.player();
+    pl.update_render_size(width, height, s.scale_factor);
     let settings = store::settings_snapshot();
     let mode = aspect::Mode::parse(&settings.aspect_mode);
-    let fit = match mode {
-        aspect::Mode::Fill | aspect::Mode::Auto => SurfaceFit::Fill,
-        _ => SurfaceFit::Fit,
-    };
+    let frame = pl.render_frame_size();
+    let video = (pl.video_size.0 as f32, pl.video_size.1 as f32);
+    let (region, fit_mode) = aspect::resolve(mode, frame, video, pl.auto_crop.trim);
+    let (vx, vy, vw, vh) = aspect::layout((width, height), frame, region, fit_mode);
+    let pic_rect = region.in_frame((vx, vy, vw, vh));
     let radius = if s.fullscreen || s.theater || compact { 0.0 } else { 12.0 };
     let show_controls = s.controls_visible();
 
@@ -81,6 +83,7 @@ pub fn player_view(s: &AppState, width: f32, height: f32, p: Pal, compact: bool)
         .on_double_press(|s: &mut AppState, tx: &mut Tx| {
             if store::settings_snapshot().double_click_fullscreen {
                 s.fullscreen = !s.fullscreen;
+                s.windowed_fullscreen = false;
                 tx.set_full_screen(s.fullscreen);
             }
         })
@@ -104,12 +107,27 @@ pub fn player_view(s: &AppState, width: f32, height: f32, p: Pal, compact: bool)
             false
         });
 
-    if !pl.audio_only {
+    if s.pip_open && !compact {
         stage = stage.child(
-            el().key("video-surface")
+            col()
+                .key("pip-placeholder")
                 .absolute(0.0, 0.0)
                 .size(width, height)
-                .native_surface(&pl.surface, fit),
+                .center()
+                .gap(12.0)
+                .fill(Color::srgb(0x121216))
+                .child(icon("picture-in-picture", 42.0, p.accent))
+                .child(text(t("Playing in Picture-in-Picture")).font(p.title()).color(Color::WHITE))
+                .child(osd_pill("pip-return", t("Return to player"), p, |s, tx| {
+                    crate::ui::pip::close_floating(s, tx);
+                })),
+        );
+    } else if !pl.audio_only {
+        stage = stage.child(
+            el().key("video-surface")
+                .absolute(vx, vy)
+                .size(vw, vh)
+                .native_surface(&pl.surface, SurfaceFit::Stretch),
         );
     } else {
         stage = stage.child(
@@ -131,11 +149,13 @@ pub fn player_view(s: &AppState, width: f32, height: f32, p: Pal, compact: bool)
     }
 
     if settings.annotations && !compact {
-        stage = stage.child(annotations_overlay(s, width, height, p));
+        stage = stage.child(annotations_overlay(s, pic_rect, p));
     }
 
-    if !compact && pl.duration > 20.0 && pl.time >= pl.duration - 20.0 && !pl.endscreen.is_empty() {
-        stage = stage.child(endscreen_overlay(s, width, height, p));
+    if !compact && !pl.endscreen.is_empty() {
+        if let Some(layer) = endscreen_overlay(s, pic_rect, p) {
+            stage = stage.child(layer);
+        }
     }
 
     if settings.show_player_title && show_controls && !compact {
@@ -215,29 +235,66 @@ pub fn player_view(s: &AppState, width: f32, height: f32, p: Pal, compact: bool)
     }
 
     if let Some(fb) = pl.active_feedback() {
-        stage = stage.child(feedback_overlay(fb, width, height, p));
+        stage = stage.child(feedback_overlay(fb, pl.volume, width, height, p));
     }
 
     if let Some(seg) = &pl.sb_prompt {
         let cat = services::sponsor_category_name(&seg.category);
+        let uuid_up = seg.uuid.clone();
+        let uuid_dn = seg.uuid.clone();
         stage = stage.child(
             row()
                 .key("sb-prompt")
-                .absolute((width - 280.0).max(12.0), (height - 110.0).max(12.0))
+                .absolute((width - 360.0).max(12.0), (height - 114.0).max(12.0))
                 .px(14.0)
                 .py(8.0)
-                .gap(10.0)
+                .gap(8.0)
                 .center_y()
                 .radius(20.0)
-                .fill(Color::BLACK.alpha(0.76))
+                .fill(Color::BLACK.alpha(0.78))
                 .backdrop_blur(BackdropBlur::new(14.0))
                 .border(1.0, Color::WHITE.alpha(0.18))
+                .on_press(|s: &mut AppState| s.bump_controls())
                 .child(text(tf!("Skip {0}?", t(cat))).font(p.body_bold()).color(Color::WHITE))
                 .child(osd_pill("sb-skip", t("Skip"), p, |s: &mut AppState, _| {
                     s.player_mut().skip_sb_prompt();
                 }))
+                .child(osd_btn("sb-up", "thumbs-up", t("Upvote segment"), move |s: &mut AppState, _| {
+                    s.player().vote_sb(uuid_up.clone(), true);
+                }))
+                .child(osd_btn("sb-dn", "thumbs-down", t("Downvote segment"), move |s: &mut AppState, _| {
+                    s.player().vote_sb(uuid_dn.clone(), false);
+                }))
                 .child(osd_btn("sb-dismiss", "x", t("Dismiss"), |s: &mut AppState, _| {
                     s.player_mut().dismiss_sb_prompt();
+                })),
+        );
+    } else if let Some((seg, _, _)) = pl.active_sb_unskip() {
+        let cat = services::sponsor_category_name(&seg.category);
+        let uuid_up = seg.uuid.clone();
+        let uuid_dn = seg.uuid.clone();
+        stage = stage.child(
+            row()
+                .key("sb-unskip")
+                .absolute((width - 360.0).max(12.0), (height - 114.0).max(12.0))
+                .px(14.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(20.0)
+                .fill(Color::BLACK.alpha(0.78))
+                .backdrop_blur(BackdropBlur::new(14.0))
+                .border(1.0, Color::WHITE.alpha(0.18))
+                .on_press(|s: &mut AppState| s.bump_controls())
+                .child(text(tf!("Skipped {0}", t(cat))).font(p.small()).color(Color::WHITE))
+                .child(osd_pill("sb-undo", t("Unskip"), p, |s: &mut AppState, _| {
+                    s.player_mut().unskip_sb();
+                }))
+                .child(osd_btn("sb-u-up", "thumbs-up", t("Upvote segment"), move |s: &mut AppState, _| {
+                    s.player().vote_sb(uuid_up.clone(), true);
+                }))
+                .child(osd_btn("sb-u-dn", "thumbs-down", t("Downvote segment"), move |s: &mut AppState, _| {
+                    s.player().vote_sb(uuid_dn.clone(), false);
                 })),
         );
     }
@@ -246,7 +303,7 @@ pub fn player_view(s: &AppState, width: f32, height: f32, p: Pal, compact: bool)
         if show_controls && !compact {
             stage = stage.child(
                 el().key("jump-ahead")
-                    .absolute((width - 150.0).max(12.0), (height - 112.0).max(12.0))
+                    .absolute((width - 150.0).max(12.0), (height - 156.0).max(12.0))
                     .child(osd_pill(
                         "jump-ahead-btn",
                         t("Jump ahead"),
@@ -275,16 +332,22 @@ pub fn player_view(s: &AppState, width: f32, height: f32, p: Pal, compact: bool)
 
     el().key("player-root")
         .size(width, height)
-        .child(glow_backdrop(pl.ambient, settings.ambient_mode && !compact, p.dark))
+        .child(glow_backdrop(
+            pl.ambient,
+            width,
+            height,
+            settings.ambient_mode && !compact,
+            p.dark,
+        ))
         .child(stage)
 }
 
-fn feedback_overlay(fb: KeyboardFeedback, width: f32, height: f32, p: Pal) -> El {
+fn feedback_overlay(fb: KeyboardFeedback, volume: f64, width: f32, height: f32, p: Pal) -> El {
     let (ic, label) = match fb {
         KeyboardFeedback::Play => ("play-fill", String::new()),
         KeyboardFeedback::Pause => ("pause-fill", String::new()),
         KeyboardFeedback::Mute(true) => ("volume-x", t("Muted").to_string()),
-        KeyboardFeedback::Mute(false) => ("volume-2", format!("{}%", 100)),
+        KeyboardFeedback::Mute(false) => ("volume-2", format!("{}%", volume.round() as i32)),
         KeyboardFeedback::Volume(v) => ("volume-2", format!("{}%", v.round() as i32)),
         KeyboardFeedback::Seek(d) => (
             if d >= 0.0 { "fast-forward" } else { "skip-back" },
@@ -311,12 +374,13 @@ fn feedback_overlay(fb: KeyboardFeedback, width: f32, height: f32, p: Pal) -> El
         .child(pill)
 }
 
-fn annotations_overlay(s: &AppState, width: f32, height: f32, p: Pal) -> El {
+fn annotations_overlay(s: &AppState, rect: (f32, f32, f32, f32), p: Pal) -> El {
     let pl = s.player();
     let t_now = pl.time;
+    let (rx, ry, width, height) = rect;
     let mut layer = el()
         .key("annotations-layer")
-        .absolute(0.0, 0.0)
+        .absolute(rx, ry)
         .size(width, height);
     for ann in pl.annotations.iter() {
         if !ann.visible_at(t_now) || ann.text.trim().is_empty() {
@@ -359,24 +423,43 @@ fn annotations_overlay(s: &AppState, width: f32, height: f32, p: Pal) -> El {
     layer
 }
 
-fn endscreen_overlay(s: &AppState, width: f32, height: f32, p: Pal) -> El {
+fn endscreen_overlay(s: &AppState, rect: (f32, f32, f32, f32), p: Pal) -> Option<El> {
     let pl = s.player();
+    let t_now = pl.time;
+    let visible: Vec<_> = pl
+        .endscreen
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            if c.end_secs > c.start_secs {
+                t_now >= c.start_secs && t_now <= c.end_secs
+            } else {
+                pl.duration > 20.0 && t_now >= pl.duration - 20.0
+            }
+        })
+        .collect();
+    if visible.is_empty() {
+        return None;
+    }
+    let (rx, ry, width, height) = rect;
     let mut layer = el()
         .key("endscreen-layer")
-        .absolute(0.0, 0.0)
+        .absolute(rx, ry)
         .size(width, height);
-    for (i, card) in pl.endscreen.iter().enumerate() {
-        let cx = (card.left * width).clamp(8.0, (width - 140.0).max(8.0));
-        let cy = (card.top * height).clamp(8.0, (height - 100.0).max(8.0));
-        let cw = (card.width * width).clamp(110.0, 260.0);
-        let ch = (cw / card.aspect_ratio.max(0.5)).clamp(64.0, 180.0);
+    for (i, card) in visible {
+        let cw = (card.width * width).clamp(96.0, 280.0);
+        let ch = (cw / card.aspect_ratio.max(0.5)).clamp(64.0, 200.0);
+        let cx = (card.left * width).clamp(8.0, (width - cw - 8.0).max(8.0));
+        let cy = (card.top * height).clamp(8.0, (height - ch - 8.0).max(8.0));
+        let is_channel = card.style.eq_ignore_ascii_case("CHANNEL");
+        let card_radius = if is_channel { (cw.min(ch) / 2.0).min(90.0) } else { 10.0 };
         let target = card.target.clone();
         let mut el_card = col()
             .key(format!("end-{i}"))
             .absolute(cx, cy)
             .size(cw, ch)
-            .radius(10.0)
-            .clip_rounded(10.0)
+            .radius(card_radius)
+            .clip_rounded(card_radius)
             .fill(Color::BLACK.alpha(0.75))
             .border(1.5, Color::WHITE.alpha(0.3))
             .cursor(Cursor::Pointer)
@@ -401,7 +484,7 @@ fn endscreen_overlay(s: &AppState, width: f32, height: f32, p: Pal) -> El {
             }
         }
         el_card = el_card.child(
-            el().absolute(0.0, ch - 34.0)
+            el().absolute(0.0, (ch - 32.0).max(0.0))
                 .w(cw)
                 .px(8.0)
                 .py(6.0)
@@ -410,7 +493,7 @@ fn endscreen_overlay(s: &AppState, width: f32, height: f32, p: Pal) -> El {
         );
         layer = layer.child(el_card);
     }
-    layer
+    Some(layer)
 }
 
 fn stats_overlay(s: &AppState, p: Pal) -> El {
@@ -425,6 +508,7 @@ fn stats_overlay(s: &AppState, p: Pal) -> El {
         .fill(Color::BLACK.alpha(0.82))
         .backdrop_blur(BackdropBlur::new(14.0))
         .border(1.0, Color::WHITE.alpha(0.16))
+        .on_press(|s: &mut AppState| s.bump_controls())
         .child(
             row()
                 .w_full()
@@ -450,6 +534,7 @@ fn stats_overlay(s: &AppState, p: Pal) -> El {
 
 fn controls_bar(s: &AppState, width: f32, height: f32, p: Pal, compact: bool) -> El {
     let pl = s.player();
+    let settings = store::settings_snapshot();
     let bar_h = if compact { 58.0 } else { 78.0 };
     let scrub_w = (width - 28.0).max(80.0);
     let dur = pl.duration.max(0.0);
@@ -461,32 +546,78 @@ fn controls_bar(s: &AppState, width: f32, height: f32, p: Pal, compact: bool) ->
 
     let mut track = el()
         .key("scrub-bar")
-        .size(scrub_w, 18.0)
+        .size(scrub_w, 22.0)
         .cursor(Cursor::Pointer)
+        .on_hover_change(|s: &mut AppState, inside, _| {
+            if !inside {
+                s.player_mut().scrub_hover = None;
+            }
+        })
+        .on_pointer_move_local(move |s: &mut AppState, pt, _| {
+            let f = (pt.x / scrub_w).clamp(0.0, 1.0);
+            s.player_mut().scrub_hover = Some(f);
+            s.bump_controls();
+        })
         .on_drag(move |s: &mut AppState, d: &mut Drag, _| {
             let dur = s.player().duration;
-            if dur > 0.0 && matches!(d.phase, Phase::Down | Phase::Move | Phase::Up) {
-                let target = ((d.x / scrub_w).clamp(0.0, 1.0) as f64) * dur;
-                s.player_mut().seek_to(target);
-                s.bump_controls();
+            if dur > 0.0 {
+                let f = (d.x / scrub_w).clamp(0.0, 1.0);
+                let target = (f as f64) * dur;
+                match d.phase {
+                    Phase::Down | Phase::Up => {
+                        s.player_mut().scrub_hover = Some(f);
+                        s.player_mut().seek_to_mode(target, true);
+                        s.bump_controls();
+                    }
+                    Phase::Move => {
+                        s.player_mut().scrub_hover = Some(f);
+                        s.player_mut().seek_to_mode(target, false);
+                        s.bump_controls();
+                    }
+                    _ => {}
+                }
             }
         })
         .child(
             el().key("scrub-bg")
-                .absolute(0.0, 7.0)
+                .absolute(0.0, 11.0)
                 .size(scrub_w, 4.0)
                 .radius(2.0)
                 .fill(Color::WHITE.alpha(0.28)),
         );
 
     if dur > 0.0 {
+        if settings.show_heatmap && !pl.heatmap.is_empty() && !compact {
+            let bins = 48usize;
+            let bin_w = (scrub_w / bins as f32).max(2.0);
+            for b in 0..bins {
+                let t0 = (b as f64 / bins as f64) * dur;
+                let t1 = ((b + 1) as f64 / bins as f64) * dur;
+                let score = pl
+                    .heatmap
+                    .iter()
+                    .filter(|(s, e, _)| *e >= t0 && *s <= t1)
+                    .map(|(_, _, sc)| *sc)
+                    .fold(0.0f32, f32::max);
+                if score > 0.05 {
+                    let bh = (score * 10.0).clamp(1.0, 10.0);
+                    track = track.child(
+                        el().key(format!("hm-{b}"))
+                            .absolute(b as f32 * bin_w, 11.0 - bh)
+                            .size((bin_w - 1.0).max(1.0), bh)
+                            .radius(1.0)
+                            .fill(Color::WHITE.alpha(0.32)),
+                    );
+                }
+            }
+        }
         for (i, (a, b)) in pl.buffered_ranges().into_iter().enumerate() {
             let x0 = ((a / dur).clamp(0.0, 1.0) as f32) * scrub_w;
             let x1 = ((b / dur).clamp(0.0, 1.0) as f32) * scrub_w;
             if x1 > x0 + 1.0 {
                 track = track.child(
                     el().key(format!("buf-{i}"))
-                        .absolute(x0, 7.0)
+                        .absolute(x0, 11.0)
                         .size(x1 - x0, 4.0)
                         .radius(2.0)
                         .fill(Color::WHITE.alpha(0.45)),
@@ -500,7 +631,7 @@ fn controls_bar(s: &AppState, width: f32, height: f32, p: Pal, compact: bool) ->
             let col_sb = Color::srgb(services::sponsor_category_color(&seg.category));
             track = track.child(
                 el().key(format!("sb-{i}"))
-                    .absolute(x0, 6.0)
+                    .absolute(x0, 10.0)
                     .size(w, 6.0)
                     .radius(2.0)
                     .fill(col_sb),
@@ -511,10 +642,37 @@ fn controls_bar(s: &AppState, width: f32, height: f32, p: Pal, compact: bool) ->
                 let cx = ((ch.start / dur).clamp(0.0, 1.0) as f32) * scrub_w;
                 track = track.child(
                     el().key(format!("ch-tick-{i}"))
-                        .absolute(cx, 6.0)
+                        .absolute(cx, 10.0)
                         .size(2.0, 6.0)
                         .fill(Color::BLACK.alpha(0.85)),
                 );
+            }
+        }
+        if let Some(a) = pl.ab_a {
+            let ax = ((a / dur).clamp(0.0, 1.0) as f32) * scrub_w;
+            track = track.child(
+                el().key("ab-a-mark")
+                    .absolute((ax - 1.5).max(0.0), 6.0)
+                    .size(3.0, 14.0)
+                    .radius(1.5)
+                    .fill(Color::srgb(0x3EA6FF)),
+            );
+            if let Some(b) = pl.ab_b {
+                let bx = ((b / dur).clamp(0.0, 1.0) as f32) * scrub_w;
+                track = track
+                    .child(
+                        el().key("ab-span")
+                            .absolute(ax, 10.0)
+                            .size((bx - ax).max(2.0), 6.0)
+                            .fill(Color::srgb(0x3EA6FF).alpha(0.35)),
+                    )
+                    .child(
+                        el().key("ab-b-mark")
+                            .absolute((bx - 1.5).max(0.0), 6.0)
+                            .size(3.0, 14.0)
+                            .radius(1.5)
+                            .fill(Color::srgb(0x3EA6FF)),
+                    );
             }
         }
     }
@@ -522,19 +680,99 @@ fn controls_bar(s: &AppState, width: f32, height: f32, p: Pal, compact: bool) ->
     track = track
         .child(
             el().key("scrub-fill")
-                .absolute(0.0, 7.0)
+                .absolute(0.0, 11.0)
                 .size(scrub_w * frac, 4.0)
                 .radius(2.0)
                 .fill(p.accent),
         )
         .child(
             el().key("scrub-knob")
-                .absolute((scrub_w * frac - 6.0).clamp(0.0, (scrub_w - 12.0).max(0.0)), 3.0)
+                .absolute((scrub_w * frac - 6.0).clamp(0.0, (scrub_w - 12.0).max(0.0)), 7.0)
                 .size(12.0, 12.0)
                 .radius(6.0)
                 .fill(p.accent)
                 .border(1.5, Color::WHITE),
         );
+
+    let mut hover_tip: Option<El> = None;
+    if !compact && dur > 0.0 {
+        if let Some(hf) = pl.scrub_hover {
+            let htime = (hf as f64) * dur;
+            let mut tip_col = col()
+                .key("scrub-tooltip-inner")
+                .center()
+                .gap(4.0)
+                .padding(6.0)
+                .radius(8.0)
+                .fill(Color::BLACK.alpha(0.86))
+                .border(1.0, Color::WHITE.alpha(0.18));
+            let mut tip_w = 96.0f32;
+            let mut tip_h = 34.0f32;
+            if settings.show_storyboard {
+                if let Some(sb) = &pl.storyboard {
+                    if let Some((sheet_url, col_i, row_i)) = sb.frame_at(htime, dur) {
+                        if let Some(px) = crate::ui::image_cache::url_pixels(&sheet_url) {
+                            let tw = (sb.width as f32).clamp(120.0, 180.0);
+                            let th = if sb.width > 0 && sb.height > 0 {
+                                (tw * sb.height as f32 / sb.width as f32).clamp(68.0, 110.0)
+                            } else {
+                                90.0
+                            };
+                            let full_w = tw * sb.cols.max(1) as f32;
+                            let full_h = th * sb.rows.max(1) as f32;
+                            tip_w = tw + 12.0;
+                            tip_h = th + 46.0;
+                            tip_col = tip_col.child(
+                                el().key("sb-frame-clip")
+                                    .size(tw, th)
+                                    .radius(6.0)
+                                    .clip_rounded(6.0)
+                                    .fill(Color::BLACK)
+                                    .child(
+                                        el().key("sb-sheet")
+                                            .absolute(-(col_i as f32 * tw), -(row_i as f32 * th))
+                                            .size(full_w, full_h)
+                                            .pixels_fit(&px, SurfaceFit::Stretch),
+                                    ),
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(ch) = pl.chapters.iter().rfind(|c| htime >= c.start) {
+                tip_w = tip_w.max(150.0);
+                tip_h += 16.0;
+                tip_col = tip_col.child(
+                    text(ch.title.as_str())
+                        .font(p.caption())
+                        .color(Color::WHITE)
+                        .truncate(),
+                );
+            }
+            if let Some(seg) = pl.segments.iter().find(|sg| htime >= sg.start && htime <= sg.end) {
+                let cname = t(services::sponsor_category_name(&seg.category));
+                tip_h += 16.0;
+                tip_col = tip_col.child(
+                    text(cname)
+                        .font(p.caption())
+                        .color(Color::srgb(services::sponsor_category_color(&seg.category))),
+                );
+            }
+            tip_col = tip_col.child(
+                text(format_duration(htime as u64))
+                    .font(p.body_bold())
+                    .color(Color::WHITE),
+            );
+            let tx_pos = (14.0 + scrub_w * hf - tip_w / 2.0).clamp(8.0, (width - tip_w - 8.0).max(8.0));
+            let ty_pos = (height - bar_h - tip_h - 8.0).max(8.0);
+            hover_tip = Some(
+                el().key("scrub-tooltip")
+                    .absolute(tx_pos, ty_pos)
+                    .w(tip_w)
+                    .child(tip_col),
+            );
+        }
+    }
 
     let time_label = if pl.is_live() {
         "LIVE".to_string()
@@ -549,9 +787,11 @@ fn controls_bar(s: &AppState, width: f32, height: f32, p: Pal, compact: bool) ->
         .size(vol_w, 18.0)
         .cursor(Cursor::Pointer)
         .on_drag(move |s: &mut AppState, d: &mut Drag, _| {
-            if matches!(d.phase, Phase::Down | Phase::Move | Phase::Up) {
-                let v = ((d.x / vol_w).clamp(0.0, 1.0) * 100.0) as f64;
-                s.player_mut().set_volume(v);
+            let v = ((d.x / vol_w).clamp(0.0, 1.0) * 100.0) as f64;
+            match d.phase {
+                Phase::Down | Phase::Move => s.player_mut().set_volume_live(v),
+                Phase::Up => s.player_mut().set_volume(v),
+                _ => {}
             }
         })
         .child(
@@ -694,31 +934,53 @@ fn controls_bar(s: &AppState, width: f32, height: f32, p: Pal, compact: bool) ->
         t("Fullscreen"),
         |s: &mut AppState, tx: &mut Tx| {
             s.fullscreen = !s.fullscreen;
+            s.windowed_fullscreen = false;
             tx.set_full_screen(s.fullscreen);
         },
     ));
 
-    col()
+    let shade_alpha = match settings.controls_shade.as_str() {
+        "none" => 0.0,
+        "subtle" => 0.48,
+        _ => 0.86,
+    };
+
+    let bar = col()
         .key("player-controls")
         .absolute(0.0, (height - bar_h).max(0.0))
         .size(width, bar_h)
         .px(14.0)
         .pb(8.0)
-        .pt(6.0)
-        .gap(4.0)
-        .gradient(Color::TRANSPARENT, Color::BLACK.alpha(0.86))
+        .pt(4.0)
+        .gap(2.0)
+        .gradient(Color::TRANSPARENT, Color::BLACK.alpha(shade_alpha))
         .on_press(|s: &mut AppState| s.bump_controls())
         .child(track)
-        .child(row().w_full().justify_between().center_y().child(left).child(right))
+        .child(row().w_full().justify_between().center_y().child(left).child(right));
+
+    if let Some(tip) = hover_tip {
+        el().key("player-controls-wrap")
+            .absolute(0.0, 0.0)
+            .size(width, height)
+            .child(tip)
+            .child(bar)
+    } else {
+        bar
+    }
 }
 
 fn gear_menu(s: &AppState, menu: PlayerMenu, width: f32, height: f32, p: Pal) -> El {
     let pl = s.player();
     let settings = store::settings_snapshot();
     let mw = 260.0;
+    let ab_label = match (pl.ab_a, pl.ab_b) {
+        (Some(a), Some(b)) => format!("{} - {}", format_duration(a as u64), format_duration(b as u64)),
+        (Some(a), None) => format!("A: {}", format_duration(a as u64)),
+        _ => t("Off").to_string(),
+    };
     let mut list = col()
         .key("gear-menu")
-        .absolute((width - mw - 14.0).max(12.0), (height - 340.0).max(12.0))
+        .absolute((width - mw - 14.0).max(12.0), (height - 372.0).max(12.0))
         .w(mw)
         .padding(8.0)
         .gap(2.0)
@@ -778,13 +1040,31 @@ fn gear_menu(s: &AppState, menu: PlayerMenu, width: f32, height: f32, p: Pal) ->
                     |s: &mut AppState, _| s.player_menu = Some(PlayerMenu::Eq),
                 ))
                 .child(menu_row(
+                    "gm-ab",
+                    t("A-B repeat"),
+                    &ab_label,
+                    p,
+                    |s: &mut AppState, _| {
+                        let pl = s.player_mut();
+                        if pl.ab_a.is_none() {
+                            pl.ab_mark_a();
+                        } else if pl.ab_b.is_none() {
+                            pl.ab_mark_b();
+                        } else {
+                            pl.ab_clear();
+                        }
+                    },
+                ))
+                .child(menu_row(
                     "gm-amb",
                     t("Ambient mode"),
                     if settings.ambient_mode { t("On") } else { t("Off") },
                     p,
                     |s: &mut AppState, _| {
                         store::update_settings(|st| st.ambient_mode = !st.ambient_mode);
-                        s.player_mut().apply_settings();
+                        for pl in s.all_players_mut() {
+                            pl.apply_settings();
+                        }
                     },
                 ))
                 .child(menu_row(
@@ -812,7 +1092,11 @@ fn gear_menu(s: &AppState, menu: PlayerMenu, width: f32, height: f32, p: Pal) ->
                     if pl.show_stats { t("On") } else { t("Off") },
                     p,
                     |s: &mut AppState, _| {
-                        s.player_mut().show_stats = !s.player().show_stats;
+                        let next = !s.player().show_stats;
+                        s.player_mut().show_stats = next;
+                        if next {
+                            s.player_mut().refresh_stats_async();
+                        }
                         s.player_menu = None;
                     },
                 ));
@@ -913,7 +1197,9 @@ fn gear_menu(s: &AppState, menu: PlayerMenu, width: f32, height: f32, p: Pal) ->
                     p,
                     move |s: &mut AppState, _| {
                         store::update_settings(|st| st.aspect_mode = val.to_string());
-                        s.player_mut().apply_settings();
+                        for pl in s.all_players_mut() {
+                            pl.apply_settings();
+                        }
                         s.player_menu = None;
                     },
                 ));

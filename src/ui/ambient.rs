@@ -1,7 +1,7 @@
 use rune::tok::motion;
 use rune::{Color, El, el};
 
-pub fn glow_backdrop(ambient: Option<[f32; 3]>, enabled: bool, dark: bool) -> El {
+pub fn glow_backdrop(ambient: Option<[f32; 3]>, width: f32, height: f32, enabled: bool, dark: bool) -> El {
     if !enabled || !dark {
         return el().key("ambient-off").size(0.0, 0.0).a11y_hidden();
     }
@@ -21,12 +21,11 @@ pub fn glow_backdrop(ambient: Option<[f32; 3]>, enabled: bool, dark: bool) -> El
     );
     el().key("ambient-glow")
         .absolute(-48.0, -32.0)
-        .w_full()
-        .h_full()
+        .size(width + 96.0, height + 64.0)
         .radius(48.0)
         .radial_gradient(
             [0.5, 0.5],
-            420.0,
+            (width.max(height) * 0.65).max(360.0),
             [(0.0, c0), (0.65, c1), (1.0, Color::TRANSPARENT)],
         )
         .motion(motion::CALM)

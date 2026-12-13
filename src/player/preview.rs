@@ -5,9 +5,11 @@ use crate::events::{AppEvent, dispatch, emit};
 use crate::store;
 use rune::{NativeSurface, Waker};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const DELAY: Duration = Duration::from_millis(650);
+const IDLE_SHUTDOWN: Duration = Duration::from_secs(20);
 
 pub struct Preview {
     mpv: Option<Arc<Mpv>>,
@@ -16,7 +18,17 @@ pub struct Preview {
     pub pos: f64,
     pub dur: f64,
     pub ready: bool,
-    serial: u64,
+    serial: Arc<AtomicU64>,
+    idle_since: Option<Instant>,
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.surface.clear();
+        if let Some(m) = self.mpv.take() {
+            std::thread::spawn(move || drop(m));
+        }
+    }
 }
 
 impl Preview {
@@ -28,7 +40,8 @@ impl Preview {
             pos: 0.0,
             dur: 0.0,
             ready: false,
-            serial: 0,
+            serial: Arc::new(AtomicU64::new(0)),
+            idle_since: None,
         }
     }
 
@@ -53,18 +66,25 @@ impl Preview {
         if self.id.as_deref() == Some(id) {
             return;
         }
-        self.serial += 1;
-        let serial = self.serial;
+        let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
+        let serial_ref = self.serial.clone();
         self.id = Some(id.to_string());
         self.ready = false;
         self.pos = 0.0;
         self.dur = 0.0;
+        self.idle_since = None;
         let vid = id.to_string();
         std::thread::spawn(move || {
             std::thread::sleep(DELAY);
+            if serial_ref.load(Ordering::Acquire) != serial {
+                return;
+            }
             let info = streams::get_streams(&vid).ok();
+            if serial_ref.load(Ordering::Acquire) != serial {
+                return;
+            }
             dispatch(move |state, _| {
-                if state.preview.serial != serial {
+                if state.preview.serial.load(Ordering::Acquire) != serial {
                     return;
                 }
                 if let Some(info) = info {
@@ -75,37 +95,63 @@ impl Preview {
     }
 
     pub fn stop(&mut self) {
-        self.serial += 1;
+        self.serial.fetch_add(1, Ordering::AcqRel);
         self.id = None;
         self.ready = false;
         self.pos = 0.0;
         self.dur = 0.0;
+        self.surface.clear();
         if let Some(m) = &self.mpv {
             let _ = m.command(&["stop"]);
+            self.idle_since = Some(Instant::now());
+        }
+    }
+
+    pub fn tick_idle(&mut self) {
+        if self.id.is_none() {
+            if let Some(since) = self.idle_since {
+                if since.elapsed() >= IDLE_SHUTDOWN {
+                    self.idle_since = None;
+                    if let Some(m) = self.mpv.take() {
+                        std::thread::spawn(move || drop(m));
+                    }
+                }
+            }
         }
     }
 
     fn start(&mut self, info: &crate::api::types::StreamInfo) {
-        let url = info
-            .video
-            .iter()
-            .filter(|v| v.height <= 480)
-            .max_by_key(|v| v.height)
-            .or_else(|| info.muxed.first())
-            .map(|f| proxy::local_url(&f.url, f.content_length, &f.mime));
+        let url = if info.hls_only || info.is_live {
+            info.hls_url.as_deref().map(|u| proxy::local_hls(u, 360, None))
+        } else {
+            info.video
+                .iter()
+                .filter(|v| v.height <= 480)
+                .max_by_key(|v| v.height)
+                .or_else(|| info.muxed.first())
+                .map(|f| proxy::local_url(&f.url, f.content_length, &f.mime))
+                .or_else(|| info.hls_url.as_deref().map(|u| proxy::local_hls(u, 360, None)))
+        };
         let Some(url) = url else { return };
         if self.mpv.is_none() {
-            let opts = [
+            let proxy_opt = store::proxy_setting().filter(|p| store::mpv_http_proxy(p));
+            let mut opts = vec![
                 ("vo", "libmpv"),
-                ("hwdec", "auto-safe"),
+                ("hwdec", "no"),
                 ("aid", "no"),
                 ("mute", "yes"),
                 ("loop-file", "inf"),
+                ("demuxer-max-bytes", "12MiB"),
+                ("framedrop", "vo"),
+                ("user-agent", crate::api::http::BROWSER_UA),
                 ("ytdl", "no"),
                 ("osc", "no"),
                 ("osd-level", "0"),
                 ("sub", "no"),
             ];
+            if let Some(p) = proxy_opt.as_deref() {
+                opts.push(("http-proxy", p));
+            }
             if let Ok(m) = Mpv::new(&opts, self.surface.clone(), |ev| {
                 emit(AppEvent::PreviewMpv(ev));
             }) {
@@ -128,7 +174,7 @@ impl Preview {
         let target = (frac.clamp(0.0, 1.0) * self.dur).max(0.0);
         self.pos = target;
         if let Some(m) = &self.mpv {
-            let _ = m.command(&["seek", &format!("{target:.2}"), "absolute"]);
+            let _ = m.command(&["seek", &format!("{target:.2}"), "absolute+keyframes"]);
         }
     }
 
